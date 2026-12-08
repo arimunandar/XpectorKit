@@ -22,6 +22,11 @@ final class XPHttpLogServer: @unchecked Sendable {
     /// Serializes writes to SSE clients; separate from `lock` so a slow socket
     /// write never blocks the accept loop or membership reads.
     let writeLock = NSLock()
+    /// Pushes arrive on any thread, navigation ones on the main thread, so the
+    /// socket writes run here and a slow viewer never blocks the caller.
+    private let broadcastQueue = DispatchQueue(label: "com.xpector.httplog.broadcast")
+    /// A viewer that takes no bytes for this long is dropped; its browser reconnects and replays.
+    private static let viewerSendTimeout = timeval(tv_sec: 2, tv_usec: 0)
     private var running = false
 
     /// Open SSE client sockets. Each `GET /stream` adds its fd here; a failed
@@ -192,6 +197,12 @@ final class XPHttpLogServer: @unchecked Sendable {
     // MARK: - SSE writers
 
     private func broadcastRaw(_ text: String) {
+        broadcastQueue.async { [weak self] in
+            self?.writeToViewers(text)
+        }
+    }
+
+    private func writeToViewers(_ text: String) {
         lock.lock()
         let targets = writers
         lock.unlock()
@@ -516,6 +527,8 @@ final class XPHttpLogServer: @unchecked Sendable {
             + "Connection: keep-alive\r\n"
             + "Access-Control-Allow-Origin: *\r\n"
             + "\r\n"
+        var sendTimeout = Self.viewerSendTimeout
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
         writeLock.lock()
         let ok = writeAll(fd, Array(head.utf8))
         writeLock.unlock()

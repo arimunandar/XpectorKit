@@ -134,7 +134,9 @@ final class XPHierarchyCapture {
         }
     }
 
-    static func captureFullScreenshotImage() -> UIImage? {
+    /// `pixelWidth` renders straight at that width, so a thumbnail never pays for a
+    /// full-resolution render plus an encode and decode on the main thread.
+    static func captureFullScreenshotImage(pixelWidth: CGFloat? = nil) -> UIImage? {
         dispatchPrecondition(condition: .onQueue(.main))
 
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
@@ -149,7 +151,7 @@ final class XPHierarchyCapture {
             size: size,
             format: {
                 let fmt = UIGraphicsImageRendererFormat()
-                fmt.scale = UIScreen.main.scale
+                fmt.scale = pixelWidth.map { $0 / size.width } ?? UIScreen.main.scale
                 fmt.opaque = true
                 return fmt
             }()

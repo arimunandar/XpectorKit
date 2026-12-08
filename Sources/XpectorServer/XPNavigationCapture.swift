@@ -38,19 +38,9 @@ final class XPNavigationCapture: @unchecked Sendable {
         guard now - lastScreenshotTime >= 0.2 else { return nil }
         lastScreenshotTime = now
 
-        guard let fullPNG = XPHierarchyCapture.captureFullScreenshot() else { return nil }
-        guard let image = UIImage(data: fullPNG) else { return nil }
+        guard let image = XPHierarchyCapture.captureFullScreenshotImage(pixelWidth: 320) else { return nil }
 
-        let targetWidth: CGFloat = 320
-        let scale = targetWidth / image.size.width
-        guard scale < 1 else { return image.jpegData(compressionQuality: 0.5) }
-        let targetSize = CGSize(width: targetWidth, height: image.size.height * scale)
-
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
-        let resized = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
-        }
-        return resized.jpegData(compressionQuality: 0.5)
+        return image.jpegData(compressionQuality: 0.5)
     }
 
     // MARK: - Start / Stop

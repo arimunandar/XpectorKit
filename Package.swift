@@ -43,5 +43,10 @@ let package = Package(
             dependencies: ["XpectorKit"],
             path: "Tests/XpectorKitTests"
         ),
+        .testTarget(
+            name: "XpectorServerTests",
+            dependencies: ["XpectorServer"],
+            path: "Tests/XpectorServerTests"
+        ),
     ]
 )
