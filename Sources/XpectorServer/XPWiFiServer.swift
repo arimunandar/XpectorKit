@@ -6,9 +6,12 @@ final class XPWiFiServer: @unchecked Sendable {
     private var serverFd: Int32 = -1
     private var clientFd: Int32 = -1
     private let lock = NSLock()
-    /// Serializes frame writes; separate from `lock` so slow socket writes
-    /// never block state reads (accept loop, hasClient).
-    private let writeLock = NSLock()
+    /// Frames are sent from any thread, navigation events and some replies from
+    /// the main thread, so the socket writes run here, one frame at a time, and a
+    /// slow client never blocks the caller.
+    private let writeQueue = DispatchQueue(label: "com.xpector.wifi.write")
+    /// A client that takes no bytes for this long is dropped; the Mac app reconnects.
+    private static let clientSendTimeout = timeval(tv_sec: 2, tv_usec: 0)
     private var running = false
 
     var onMessage: ((XPMessage, Int32) -> Void)?
@@ -57,25 +60,33 @@ final class XPWiFiServer: @unchecked Sendable {
 
     func send(message: XPMessage, to fd: Int32) {
         let frame = XPWireFrame.encode(message: message)
+        writeQueue.async { [weak self] in
+            self?.write(frame, to: fd)
+        }
+    }
 
+    private func write(_ frame: Data, to fd: Int32) {
         lock.lock()
-        let target = fd >= 0 ? fd : clientFd
+        let current = clientFd
         lock.unlock()
-        guard target >= 0 else { return }
+        // Only the current client: an older fd is closed and its number may
+        // already belong to another file.
+        let target = fd >= 0 ? fd : current
+        guard target >= 0, target == current else { return }
 
-        // Frames are written from several threads (request replies, log/perf
-        // broadcasts). Serialize the whole frame and retry partial sends —
-        // interleaved or truncated writes desync the client's frame parser.
-        writeLock.lock()
-        defer { writeLock.unlock() }
-        frame.withUnsafeBytes { buf in
+        // Retry partial sends: a truncated frame desyncs the client's parser.
+        let complete = frame.withUnsafeBytes { buf -> Bool in
             var sent = 0
             while sent < frame.count {
                 let n = Darwin.send(target, buf.baseAddress! + sent, frame.count - sent, 0)
-                guard n > 0 else { return }
+                guard n > 0 else { return false }
                 sent += n
             }
+            return true
         }
+        // Timed out or failed: end the connection. `handleClient`'s read then
+        // fails, and it closes the fd and clears `clientFd`.
+        if !complete { shutdown(target, SHUT_RDWR) }
     }
 
     func broadcast(message: XPMessage) {
@@ -133,6 +144,8 @@ final class XPWiFiServer: @unchecked Sendable {
 
             var noSigPipe: Int32 = 1
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var sendTimeout = Self.clientSendTimeout
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
 
             lock.lock()
             let old = clientFd
