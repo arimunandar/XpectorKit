@@ -170,8 +170,9 @@ Behaviour: on start it `POST /api/session` (Bearer key) → opens a
 push sites (`push`/`pushNetwork`/`pushLeak`/`pushNav`) as `{t,d}` frames using the
 same `.millisecondsSince1970` encoding. Sends `"ka"` every 15 s; reconnects with
 exponential backoff (re-joining the same session to keep the share link + replay).
-Network entries get extra header redaction (`Authorization`/`Cookie`/`Set-Cookie`/
-`x-api-key`) before leaving the device.
+Network and WebSocket entries are redacted (URL, headers, bodies) before leaving the
+device, and credential headers (`Authorization`/`Cookie`/`Set-Cookie`/`x-api-key`)
+are then replaced whole.
 
 ## Security model
 

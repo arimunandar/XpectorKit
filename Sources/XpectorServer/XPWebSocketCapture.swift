@@ -60,19 +60,36 @@ public final class XPWebSocketCapture: @unchecked Sendable {
     /// same redactors as `XPNetworkCapture`: connect headers/URL by name, and the
     /// text payload structurally (JSON walk + form/query fallback). The decoded
     /// protobuf tree and raw binary are passed through (best-effort — binary
-    /// frames can't be field-redacted without a schema).
+    /// frames can't be field-redacted without a schema). Applied for the cloud
+    /// relay and the agent API only, like `XPNetworkCapture.redactedEntry`.
     public static func redactedEvent(_ e: XPWSEvent) -> XPWSEvent {
-        e
+        XPWSEvent(
+            id: e.id,
+            connectionId: e.connectionId,
+            kind: e.kind,
+            direction: e.direction,
+            opcode: e.opcode,
+            url: e.url.map { XPNetworkCapture.redactURL($0) },
+            requestHeaders: e.requestHeaders.map { XPNetworkCapture.redactHeaders($0) },
+            textPayload: XPNetworkCapture.redactBody(e.textPayload),
+            binaryBase64: e.binaryBase64,
+            byteSize: e.byteSize,
+            closeCode: e.closeCode,
+            closeReason: e.closeReason,
+            error: e.error,
+            timestamp: e.timestamp,
+            protobuf: e.protobuf
+        )
     }
 
-    /// Recent events, oldest first, redacted for a remote inspector. Replayed to
-    /// a freshly-connected LAN/cloud viewer so its Sockets tab shows history.
+    /// Recent events, oldest first, raw. Replayed to a freshly-connected LAN
+    /// viewer so its Sockets tab shows history.
     func recentEvents(limit: Int = 200) -> [XPWSEvent] {
         lock.lock()
         var events = _buffer
         lock.unlock()
         if events.count > limit { events = Array(events.suffix(limit)) }
-        return events.map { Self.redactedEvent($0) }
+        return events
     }
 
     // MARK: - On-device inspector access (raw, on-device only)

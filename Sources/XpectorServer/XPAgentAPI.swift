@@ -265,6 +265,11 @@ extension XPHttpLogServer {
     }
 
     // MARK: - Network
+    //
+    // What an agent reads lands in its transcript, off the device, so network and
+    // WebSocket output is redacted. Filters run on the raw buffer and only the rows
+    // written out are redacted: redaction parses whole bodies, so its cost must
+    // follow the page, not the buffer (200 requests of up to 320 KB each).
 
     private func serveAgentNetwork(_ fd: Int32, _ request: XPHttpRequest) {
         struct Item: Encodable {
@@ -315,10 +320,12 @@ extension XPHttpLogServer {
 
         let page = paginate(entries, request: request, id: { $0.id.uuidString }, time: { $0.timestamp })
         let items = page.items.map { entry in
-            Item(
+            // A list row shows no headers or bodies, so only its URL needs redacting.
+            let url = XPNetworkCapture.redactURL(entry.url)
+            return Item(
                 id: entry.id.uuidString, t: entry.timestamp, method: entry.method,
-                status: entry.statusCode, host: Self.host(of: entry.url),
-                path: Self.pathAndQuery(of: entry.url), url: entry.url,
+                status: entry.statusCode, host: Self.host(of: url),
+                path: Self.pathAndQuery(of: url), url: url,
                 durationMs: (entry.durationMs * 10).rounded() / 10,
                 bytes: entry.bytesReceived, error: entry.error
             )
@@ -358,11 +365,12 @@ extension XPHttpLogServer {
             let bodyTruncated: Bool
         }
 
-        guard let entry = recentNetwork(Int.max).first(where: { $0.id.uuidString.lowercased() == id.lowercased() }) else {
+        guard let raw = recentNetwork(Int.max).first(where: { $0.id.uuidString.lowercased() == id.lowercased() }) else {
             writeAgentError(fd, status: "404 Not Found",
                             message: "No request \(id) in the recent buffer — it may have been evicted.")
             return
         }
+        let entry = XPNetworkCapture.redactedEntry(raw)
 
         let maxLen = request.int("maxLen", default: 8000, min: 100, max: 200_000)
         let (requestBody, requestClipped) = clipOptional(entry.requestBodyPreview, to: maxLen)
@@ -421,7 +429,10 @@ extension XPHttpLogServer {
         }
 
         let page = paginate(events, request: request, id: { $0.id.uuidString }, time: { $0.timestamp })
-        let items = page.items.map { event -> Item in
+        let items = page.items.map { raw -> Item in
+            // Redact before clipping: a clip can cut a secret's closing quote,
+            // and the redactor then no longer matches it.
+            let event = XPWebSocketCapture.redactedEvent(raw)
             let (payload, _) = clipOptional(event.textPayload, to: maxLen)
             return Item(
                 id: event.id.uuidString, connection: String(event.connectionId.prefix(8)),
@@ -470,9 +481,9 @@ extension XPHttpLogServer {
         writeAgentJSON(fd, Payload(
             ok: true,
             connection: events[0].connectionId,
-            url: events.first(where: { $0.url != nil })?.url,
+            url: events.first(where: { $0.url != nil })?.url.map(XPNetworkCapture.redactURL),
             eventCount: events.count,
-            events: Array(events.suffix(limit))
+            events: events.suffix(limit).map(XPWebSocketCapture.redactedEvent)
         ))
     }
 
@@ -704,7 +715,10 @@ extension XPHttpLogServer {
         let failures = recentNetwork(Int.max)
             .filter { $0.error != nil || $0.statusCode >= 400 || $0.statusCode == 0 }
             .suffix(networkLimit)
-            .map { Failure(t: $0.timestamp, method: $0.method, status: $0.statusCode, url: $0.url, error: $0.error) }
+            .map {
+                Failure(t: $0.timestamp, method: $0.method, status: $0.statusCode,
+                        url: XPNetworkCapture.redactURL($0.url), error: $0.error)
+            }
 
         let leaks = recentLeaks().filter { $0.type == .leak }.map {
             "\($0.objectClass ?? "?") x\($0.aliveCount ?? 1)"

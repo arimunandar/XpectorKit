@@ -88,8 +88,8 @@ phone) and you get a full live inspector, streamed via Server-Sent Events:
 | Tab | What you see |
 |---|---|
 | **Logs** | `print` / `NSLog` / `os_log` / crash lines, level-colored, with a text filter and autoscroll. |
-| **Network** | Each request as a `METHOD status url duration` row; click to expand headers and request/response bodies (pretty-printed JSON), with copy-as-cURL. Bodies and sensitive headers are **redacted on egress**. |
-| **Sockets** | WebSocket connections grouped by socket → a per-message timeline (direction, text/binary, size, time, newest first). Binary frames are decoded to a **protobuf field tree** with no schema, and a per-message **Protobuf / Text / Hex / Base64** toggle. Payloads redacted on egress. |
+| **Network** | Each request as a `METHOD status url duration` row; click to expand headers and request/response bodies (pretty-printed JSON), with copy-as-cURL. The LAN viewer shows real values, so a copied cURL replays; the cloud viewer gets URLs, bodies and sensitive headers **redacted**. |
+| **Sockets** | WebSocket connections grouped by socket → a per-message timeline (direction, text/binary, size, time, newest first). Binary frames are decoded to a **protobuf field tree** with no schema, and a per-message **Protobuf / Text / Hex / Base64** toggle. Text payloads are redacted in the cloud viewer only. |
 | **Leaks** | View controllers that failed to deallocate, with instance counts. |
 | **Current** | A live screenshot of the running screen, refreshed continuously. |
 | **Flow** | The navigation trail (push / pop / present / dismiss / tab) with VC names, timing, and screen thumbnails. |
@@ -259,8 +259,8 @@ can mint keys, set the optional `ADMIN_KEY` secret — then `/api/keys` requires
 tenant isolation) is in [`cloud/README.md`](cloud/README.md).
 
 > **Security.** DEBUG-only; the ingest key is compiled out of Release. Network
-> bodies and credential headers are **redacted again** on the cloud leg, the
-> relay is TLS-only, viewer links are short-lived HMAC tokens, and tenants are
+> URLs, bodies and credential headers are **redacted** before they leave the
+> device (the LAN viewer keeps real values), the relay is TLS-only, viewer links are short-lived HMAC tokens, and tenants are
 > isolated. Still, a cloud link is more exposed than a LAN socket — only generate
 > one when you mean to share.
 
