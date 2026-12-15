@@ -187,7 +187,7 @@ final class XPMockTests: XCTestCase {
         XCTAssertEqual(response?.value(forHTTPHeaderField: XPMockStore.headerName), "slash")
     }
 
-    func testDelayedAnswerCancelledFirstDeliversNothing() throws {
+    func testCancellingADelayedAnswerGivesAnErrorAndNoData() throws {
         XPURLProtocolInterceptor.isActive = true
         XPMockStore.shared.set(XPMockRule(id: "slow", method: nil, path: "/slow", status: 200,
                                           body: Data("{}".utf8), delayMs: 500))

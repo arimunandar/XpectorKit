@@ -1175,7 +1175,7 @@ extension XPHttpLogServer {
         }
         guard request.headers["origin"] == nil, Self.isLocalHost(request.headers["host"]) else {
             writeAgentError(fd, status: "403 Forbidden",
-                            message: "Mock rules cannot be changed from a web page.")
+                            message: "Mock rules change only through localhost or 127.0.0.1, never from a web page.")
             return false
         }
         return true

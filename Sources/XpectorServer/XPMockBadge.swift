@@ -9,6 +9,8 @@ final class XPMockBadge {
 
     private var window: UIWindow?
     private weak var label: UILabel?
+    private var geometryObservation: NSKeyValueObservation?
+    private var orientationObserver: NSObjectProtocol?
 
     private init() {}
 
@@ -25,10 +27,33 @@ final class XPMockBadge {
         guard count > 0 else {
             window?.isHidden = true
             window = nil
+            geometryObservation = nil
+            orientationObserver.map(NotificationCenter.default.removeObserver)
+            orientationObserver = nil
             return
         }
         if window == nil { makeWindow() }
         label?.text = " MOCK \(count) "
+    }
+
+    /// UIKit resizes full-screen windows on rotation, not this strip, so it
+    /// follows the scene itself.
+    private func layout() {
+        guard let window, let scene = window.windowScene else { return }
+        let top = scene.statusBarManager?.statusBarFrame.maxY ?? 0
+        window.frame = CGRect(x: 0, y: top, width: scene.coordinateSpace.bounds.width, height: Self.height)
+    }
+
+    private func followGeometry(of scene: UIWindowScene) {
+        if #available(iOS 16.0, *) {
+            geometryObservation = scene.observe(\.effectiveGeometry) { _, _ in
+                DispatchQueue.main.async { XPMockBadge.shared.layout() }
+            }
+        } else {
+            orientationObserver = NotificationCenter.default.addObserver(
+                forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main
+            ) { _ in XPMockBadge.shared.layout() }
+        }
     }
 
     private func makeWindow() {
@@ -54,9 +79,7 @@ final class XPMockBadge {
         // A strip just below the status bar, not a full-screen window: a window
         // over the status bar can take over its style. Above alerts, and deaf to
         // touches, so the app underneath works as usual.
-        let top = scene.statusBarManager?.statusBarFrame.maxY ?? 0
         let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: top, width: scene.coordinateSpace.bounds.width, height: Self.height)
         window.windowLevel = .alert + 1
         window.isUserInteractionEnabled = false
         window.backgroundColor = .clear
@@ -65,5 +88,7 @@ final class XPMockBadge {
 
         self.window = window
         self.label = label
+        layout()
+        followGeometry(of: scene)
     }
 }
