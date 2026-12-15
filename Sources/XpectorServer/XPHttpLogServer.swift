@@ -511,10 +511,12 @@ final class XPHttpLogServer: @unchecked Sendable {
             headers[kv[0].trimmingCharacters(in: .whitespaces).lowercased()] = kv[1].trimmingCharacters(in: .whitespaces)
         }
 
+        // A write from another machine is refused unread; an oversize one is
+        // left unread and answered 413 by the route.
         var body = Data()
-        if method == "POST" {
-            let length = Int(headers["content-length"] ?? "") ?? 0
-            guard length <= Self.maxMockBodyBytes else { return nil }
+        let length = Int(headers["content-length"] ?? "") ?? 0
+        let bodyTooLarge = length > Self.maxMockBodyBytes
+        if method == "POST", fromLoopback, !bodyTooLarge {
             var buffer = [UInt8](repeating: 0, count: 64 * 1024)
             while body.count < length {
                 let n = recv(fd, &buffer, min(buffer.count, length - body.count), 0)
@@ -524,7 +526,7 @@ final class XPHttpLogServer: @unchecked Sendable {
         }
 
         return XPHttpRequest(path: path, query: query, method: method, headers: headers,
-                             body: body, fromLoopback: fromLoopback)
+                             body: body, fromLoopback: fromLoopback, bodyTooLarge: bodyTooLarge)
     }
 
     /// A fixture for a whole screen fits easily; the cap keeps a peer from

@@ -122,7 +122,109 @@ final class XPMockTests: XCTestCase {
         XCTAssertTrue(XPMockStore.shared.all().isEmpty)
     }
 
+    func testWritesFromAWebPageAreRefused() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        server.start()
+        defer { server.stop() }
+        let rule = #"{"path":"/a","body":{}}"#
+
+        // A page that rebinds its name to 127.0.0.1 is same-origin: it sends the
+        // header without a preflight, but always with Origin and its own Host.
+        let withOrigin = try send("POST /api/mocks", headers: ["X-Xpector-Agent: 1", "Origin: http://evil.example"], body: rule)
+        XCTAssertTrue(withOrigin.hasPrefix("HTTP/1.1 403"), withOrigin)
+        let foreignHost = try send("POST /api/mocks", host: "evil.example:\(Self.testPort)", headers: ["X-Xpector-Agent: 1"], body: rule)
+        XCTAssertTrue(foreignHost.hasPrefix("HTTP/1.1 403"), foreignHost)
+        XCTAssertTrue(XPMockStore.shared.all().isEmpty)
+
+        let local = try send("POST /api/mocks", host: "127.0.0.1:\(Self.testPort)", headers: ["X-Xpector-Agent: 1"], body: rule)
+        XCTAssertTrue(local.hasPrefix("HTTP/1.1 200"), local)
+    }
+
+    func testOversizeBodyIsAnswered413() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        server.start()
+        defer { server.stop() }
+
+        let response = try send("POST /api/mocks", headers: ["X-Xpector-Agent: 1"],
+                                contentLength: XPHttpLogServer.maxMockBodyBytes + 1)
+        XCTAssertTrue(response.hasPrefix("HTTP/1.1 413"), response)
+    }
+
+    func testOtherRoutesStayGetOnly() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        server.start()
+        defer { server.stop() }
+
+        XCTAssertEqual(try send("POST /api/network", headers: ["X-Xpector-Agent: 1"], body: "{}"), "")
+        XCTAssertTrue(try send("GET /api/network").hasPrefix("HTTP/1.1 200"))
+    }
+
+    func testNetworkListMarksAnsweredMocks() throws {
+        let mocked = XPNetworkEntry(url: "https://api.example.com/fund/list", method: "POST", statusCode: 200,
+                                    requestHeaders: [:], responseHeaders: [XPMockStore.headerName: "gold"],
+                                    requestBodyPreview: nil, responseBodyPreview: "{}", durationMs: 0,
+                                    bytesReceived: 2, error: nil)
+        let real = XPNetworkEntry(url: "https://api.example.com/stock/list", method: "POST", statusCode: 200,
+                                  requestHeaders: [:], responseHeaders: [:], requestBodyPreview: nil,
+                                  responseBodyPreview: "{}", durationMs: 5, bytesReceived: 2, error: nil)
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] }, recentNetwork: { _ in [mocked, real] })
+        server.start()
+        defer { server.stop() }
+
+        let text = try send("GET /api/network?format=text")
+        XCTAssertTrue(text.contains("MOCK POST 200"), text)
+        XCTAssertFalse(text.contains("MOCK POST 200 5ms"), text)
+    }
+
+    func testRuleWithTrailingSlashMatchesTheLoggedPath() throws {
+        XPURLProtocolInterceptor.isActive = true
+        XPMockStore.shared.set(rule(id: "slash", method: "GET", path: "/api/list/"))
+        let url = try XCTUnwrap(URL(string: "https://api.invalid/api/list/"))
+        XCTAssertEqual(XPMockStore.shared.match(method: "GET", url: url)?.id, "slash")
+
+        let (_, response, error) = try load(url)
+        XCTAssertNil(error)
+        XCTAssertEqual(response?.value(forHTTPHeaderField: XPMockStore.headerName), "slash")
+    }
+
+    func testDelayedAnswerCancelledFirstDeliversNothing() throws {
+        XPURLProtocolInterceptor.isActive = true
+        XPMockStore.shared.set(XPMockRule(id: "slow", method: nil, path: "/slow", status: 200,
+                                          body: Data("{}".utf8), delayMs: 500))
+        let url = try XCTUnwrap(URL(string: "https://api.invalid/slow"))
+
+        let (data, _, error) = try load(url, cancelAfter: 0.05)
+        XCTAssertEqual((error as? URLError)?.code, .cancelled)
+        XCTAssertNil(data)
+    }
+
+    func testWronglyTypedFieldsAreRejected() {
+        for rule in [#"{"path":"/a","body":{},"status":"500"}"#,
+                     #"{"path":"/a","body":{},"delayMs":"300"}"#,
+                     #"{"path":"/a","body":{},"method":5}"#] {
+            XCTAssertThrowsError(try XPHttpLogServer.parseMockRules(Data(rule.utf8)), rule)
+        }
+    }
+
     // MARK: - Helpers
+
+    /// Loads `url` through the interceptor alone, optionally cancelling it.
+    private func load(_ url: URL, cancelAfter: TimeInterval? = nil) throws -> (Data?, HTTPURLResponse?, Error?) {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [XPURLProtocolInterceptor.self]
+        let done = expectation(description: "response")
+        var result: (Data?, HTTPURLResponse?, Error?)
+        let task = URLSession(configuration: config).dataTask(with: url) { data, response, error in
+            result = (data, response as? HTTPURLResponse, error)
+            done.fulfill()
+        }
+        task.resume()
+        if let cancelAfter {
+            DispatchQueue.global().asyncAfter(deadline: .now() + cancelAfter) { task.cancel() }
+        }
+        wait(for: [done], timeout: 5)
+        return result
+    }
 
     private func rule(id: String = "r", method: String?, path: String,
                       status: Int = 200, body: String = "{}") -> XPMockRule {
@@ -132,7 +234,8 @@ final class XPMockTests: XCTestCase {
     private struct NotListening: Error {}
 
     /// Sends one request over loopback and returns the whole response.
-    private func send(_ requestLine: String, headers: [String] = [], body: String = "") throws -> String {
+    private func send(_ requestLine: String, host: String = "localhost", headers: [String] = [],
+                      body: String = "", contentLength: Int? = nil) throws -> String {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(Self.testPort).bigEndian
@@ -148,7 +251,8 @@ final class XPMockTests: XCTestCase {
             }
             if connected == 0 {
                 let bodyBytes = Array(body.utf8)
-                let head = ([requestLine + " HTTP/1.1", "Host: localhost", "Content-Length: \(bodyBytes.count)"] + headers)
+                let length = contentLength ?? bodyBytes.count
+                let head = ([requestLine + " HTTP/1.1", "Host: \(host)", "Content-Length: \(length)"] + headers)
                     .joined(separator: "\r\n") + "\r\n\r\n"
                 let bytes = Array(head.utf8) + bodyBytes
                 _ = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, bytes.count, 0) }

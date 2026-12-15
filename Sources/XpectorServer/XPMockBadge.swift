@@ -5,18 +5,23 @@ import UIKit
 final class XPMockBadge {
     static let shared = XPMockBadge()
 
+    private static let height: CGFloat = 20
+
     private var window: UIWindow?
     private weak var label: UILabel?
 
     private init() {}
 
     static func install() {
-        XPMockStore.shared.onCountChange = { count in
-            DispatchQueue.main.async { XPMockBadge.shared.show(count: count) }
+        XPMockStore.shared.onChange = {
+            DispatchQueue.main.async { XPMockBadge.shared.refresh() }
         }
     }
 
-    private func show(count: Int) {
+    /// Reads the count here, on the main thread, rather than taking it from the
+    /// change: two changes on two threads can arrive in either order.
+    private func refresh() {
+        let count = XPMockStore.shared.all().count
         guard count > 0 else {
             window?.isHidden = true
             window = nil
@@ -42,12 +47,16 @@ final class XPMockBadge {
         root.view.backgroundColor = .clear
         root.view.addSubview(label)
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.topAnchor, constant: 2),
+            label.centerYAnchor.constraint(equalTo: root.view.centerYAnchor),
             label.centerXAnchor.constraint(equalTo: root.view.centerXAnchor),
         ])
 
-        // Above alerts, and deaf to touches, so the app underneath works as usual.
+        // A strip just below the status bar, not a full-screen window: a window
+        // over the status bar can take over its style. Above alerts, and deaf to
+        // touches, so the app underneath works as usual.
+        let top = scene.statusBarManager?.statusBarFrame.maxY ?? 0
         let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: top, width: scene.coordinateSpace.bounds.width, height: Self.height)
         window.windowLevel = .alert + 1
         window.isUserInteractionEnabled = false
         window.backgroundColor = .clear

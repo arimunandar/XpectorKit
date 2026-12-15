@@ -36,18 +36,22 @@ final class XPMockStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var rules: [XPMockRule] = []
+    private var changeHandler: (() -> Void)?
 
-    /// Rule count after each change; the on-screen badge listens here.
-    var onCountChange: ((Int) -> Void)?
+    /// Called after each change, on the changing thread. It carries no count:
+    /// two changes can report out of order, so a listener reads `all()` itself.
+    var onChange: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return changeHandler }
+        set { lock.lock(); changeHandler = newValue; lock.unlock() }
+    }
 
     /// Adds `rule`, replacing any rule for the same method and path.
     func set(_ rule: XPMockRule) {
         lock.lock()
         rules.removeAll { $0.method == rule.method && $0.path == rule.path }
         rules.append(rule)
-        let count = rules.count
         lock.unlock()
-        onCountChange?(count)
+        onChange?()
     }
 
     @discardableResult
@@ -55,17 +59,17 @@ final class XPMockStore: @unchecked Sendable {
         lock.lock()
         let before = rules.count
         rules.removeAll { $0.id == id }
-        let count = rules.count
+        let removed = rules.count != before
         lock.unlock()
-        onCountChange?(count)
-        return count != before
+        onChange?()
+        return removed
     }
 
     func removeAll() {
         lock.lock()
         rules.removeAll()
         lock.unlock()
-        onCountChange?(0)
+        onChange?()
     }
 
     func all() -> [XPMockRule] {
@@ -74,11 +78,13 @@ final class XPMockStore: @unchecked Sendable {
         return rules
     }
 
-    /// The newest rule that matches, with its hit counted.
+    /// The newest rule that matches, with its hit counted. Matches the path as
+    /// the network log prints it: `URL.path` drops a trailing slash.
     func match(method: String, url: URL) -> XPMockRule? {
+        let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path ?? url.path
         lock.lock()
         defer { lock.unlock() }
-        guard let index = rules.lastIndex(where: { $0.matches(method: method, path: url.path) }) else {
+        guard let index = rules.lastIndex(where: { $0.matches(method: method, path: path) }) else {
             return nil
         }
         rules[index].hits += 1

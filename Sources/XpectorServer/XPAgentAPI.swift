@@ -11,6 +11,8 @@ struct XPHttpRequest {
     var body = Data()
     /// The peer is on this machine — the simulator host, not the LAN.
     var fromLoopback = false
+    /// `Content-Length` was over the cap, so the body was not read.
+    var bodyTooLarge = false
 
     func string(_ key: String) -> String? {
         guard let value = query[key], !value.isEmpty else { return nil }
@@ -1097,8 +1099,10 @@ extension XPHttpLogServer {
 extension XPHttpLogServer {
 
     /// A browser page cannot send a custom header to another origin without a
-    /// preflight, which this server never answers, so the header keeps web
-    /// pages on this Mac from writing rules.
+    /// preflight, which this server never answers. A page that rebinds its own
+    /// name to 127.0.0.1 is same-origin and needs no preflight, so a write must
+    /// also carry no `Origin` (browsers always send one on POST and DELETE) and
+    /// name this machine in `Host`.
     static let mockWriteHeader = "x-xpector-agent"
 
     private struct MockItem: Encodable {
@@ -1119,6 +1123,11 @@ extension XPHttpLogServer {
         switch request.method {
         case "POST":
             guard allowsMockWrite(fd, request) else { return }
+            guard !request.bodyTooLarge else {
+                writeAgentError(fd, status: "413 Payload Too Large",
+                                message: "A mock body can be at most \(Self.maxMockBodyBytes / 1024) KiB.")
+                return
+            }
 
             let rules: [XPMockRule]
             do {
@@ -1164,7 +1173,25 @@ extension XPHttpLogServer {
                             message: "Send the header X-Xpector-Agent: 1 to change mock rules.")
             return false
         }
+        guard request.headers["origin"] == nil, Self.isLocalHost(request.headers["host"]) else {
+            writeAgentError(fd, status: "403 Forbidden",
+                            message: "Mock rules cannot be changed from a web page.")
+            return false
+        }
         return true
+    }
+
+    /// `Host` without its port is a loopback name or address.
+    static func isLocalHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+
+        let name: Substring
+        if host.hasPrefix("[") {
+            name = host.dropFirst().prefix { $0 != "]" }
+        } else {
+            name = host.split(separator: ":", maxSplits: 1).first ?? ""
+        }
+        return ["localhost", "127.0.0.1", "::1"].contains(String(name))
     }
 
     private func writeMockList(_ fd: Int32, _ request: XPHttpRequest) {
@@ -1182,6 +1209,16 @@ extension XPHttpLogServer {
 
     struct MockRuleError: Error, CustomStringConvertible {
         let description: String
+    }
+
+    /// An optional field: absent or null is nil, any other type is an error
+    /// rather than a silent default.
+    private static func field<T>(_ object: [String: Any], _ key: String, as _: T.Type, rule path: String) throws -> T? {
+        guard let value = object[key], !(value is NSNull) else { return nil }
+        guard let typed = value as? T else {
+            throw MockRuleError(description: "Rule \(path): \(key) has the wrong type.")
+        }
+        return typed
     }
 
     /// Reads one rule object or an array of them. `body` may be any JSON value
@@ -1206,14 +1243,14 @@ extension XPHttpLogServer {
             } else {
                 body = try JSONSerialization.data(withJSONObject: bodyValue, options: [.fragmentsAllowed])
             }
-            let method = (object["method"] as? String)?.uppercased()
+            let method = try field(object, "method", as: String.self, rule: path)?.uppercased()
             return XPMockRule(
-                id: (object["id"] as? String) ?? String(UUID().uuidString.prefix(8)).lowercased(),
+                id: try field(object, "id", as: String.self, rule: path) ?? String(UUID().uuidString.prefix(8)).lowercased(),
                 method: method == "*" ? nil : method,
                 path: path,
-                status: (object["status"] as? Int) ?? 200,
+                status: try field(object, "status", as: Int.self, rule: path) ?? 200,
                 body: body,
-                delayMs: max(0, (object["delayMs"] as? Int) ?? 0)
+                delayMs: max(0, try field(object, "delayMs", as: Int.self, rule: path) ?? 0)
             )
         }
     }
