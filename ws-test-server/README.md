@@ -27,8 +27,8 @@ Every client message is echoed back:
 - a **binary** message → a fresh protobuf binary frame.
 
 The welcome frame deliberately includes an `accessToken` field so you can verify
-**redaction** — it shows raw in the on-device inspector but `<redacted>` in the
-LAN / cloud viewers.
+**redaction** — it shows raw in the on-device inspector and the LAN viewer, but
+`<redacted>` in the cloud viewer and the agent API.
 
 ## Protobuf shape
 

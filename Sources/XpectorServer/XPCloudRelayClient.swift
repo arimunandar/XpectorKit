@@ -127,10 +127,10 @@ final class XPCloudRelayClient: @unchecked Sendable {
     // MARK: - Event push (called from the same sites that feed the LAN server)
 
     func push(_ entry: XPLogEntry) { send("log", entry) }
-    func pushNetwork(_ entry: XPNetworkEntry) { send("net", cloudSafe(entry)) }
+    func pushNetwork(_ entry: XPNetworkEntry) { send("net", self.cloudSafe(entry)) }
     func pushLeak(_ event: XPPerfEvent) { send("leak", event) }
     func pushNav(_ event: XPNavEvent) { send("nav", event) }
-    func pushWS(_ event: XPWSEvent) { send("ws", cloudSafeWS(event)) }
+    func pushWS(_ event: XPWSEvent) { send("ws", self.cloudSafeWS(event)) }
 
     // MARK: - Connection lifecycle (all on `queue`)
 
@@ -395,11 +395,14 @@ final class XPCloudRelayClient: @unchecked Sendable {
 
     // MARK: - Encoding / redaction
 
-    private func send<T: Encodable>(_ type: String, _ value: T) {
+    /// `value` is built on `queue` after the connection check: redaction parses
+    /// whole bodies, so it must not cost the caller's thread (often the main
+    /// thread), nor run at all while no share link is open.
+    private func send<T: Encodable>(_ type: String, _ value: @autoclosure @escaping () -> T) {
         queue.async {
             guard self.connected, let task = self.task else { return }
             guard
-                let data = try? self.encoder.encode(value),
+                let data = try? self.encoder.encode(value()),
                 let json = String(data: data, encoding: .utf8)
             else { return }
             // `type` is a fixed literal, so no escaping needed; `json` is already
@@ -411,9 +414,10 @@ final class XPCloudRelayClient: @unchecked Sendable {
         }
     }
 
-    /// Extra header redaction for the cloud leg (the LAN entry is already
-    /// value-redacted; this strips whole credential headers by name).
-    private func cloudSafe(_ e: XPNetworkEntry) -> XPNetworkEntry {
+    /// Masks credentials in URL, headers and bodies, then strips whole credential
+    /// headers by name. Runs on `queue`, and only while a share link is open.
+    private func cloudSafe(_ entry: XPNetworkEntry) -> XPNetworkEntry {
+        let e = XPNetworkCapture.redactedEntry(entry)
         guard redactSensitiveHeaders else { return e }
         let sensitive: Set<String> = [
             "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
@@ -432,10 +436,10 @@ final class XPCloudRelayClient: @unchecked Sendable {
         )
     }
 
-    /// Extra header redaction for the WS connect frame on the cloud leg (the LAN
-    /// event is already value-redacted; this strips whole credential headers by
-    /// name, mirroring `cloudSafe`).
-    private func cloudSafeWS(_ e: XPWSEvent) -> XPWSEvent {
+    /// Masks credentials in URL, connect headers and text payload, then strips
+    /// whole credential headers by name, mirroring `cloudSafe`.
+    private func cloudSafeWS(_ event: XPWSEvent) -> XPWSEvent {
+        let e = XPWebSocketCapture.redactedEvent(event)
         guard redactSensitiveHeaders, let headers = e.requestHeaders else { return e }
         let sensitive: Set<String> = [
             "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",

@@ -277,8 +277,8 @@ public final class XpectorServer: @unchecked Sendable {
                 port: httpPort,
                 appName: appName,
                 recentLogs: { [weak self] in self?.getRecentLogEntries() ?? [] },
-                // Replay recent requests (redacted, like the live push) so a
-                // fresh viewer sees network history too.
+                // Replay recent requests (raw, like the live push) so a fresh
+                // viewer sees network history too. The agent API redacts its own reads.
                 recentNetwork: { limit in
                     XPNetworkCapture.shared.recentEntries(limit: limit)
                 },
@@ -370,11 +370,11 @@ public final class XpectorServer: @unchecked Sendable {
         if config.enableNetworkCapture {
             let network = XPNetworkCapture.shared
             network.onEntry = { [weak self] entry in
-                // Redact on egress — the buffer is raw for the on-device inspector.
-                let safe = XPNetworkCapture.redactedEntry(entry)
-                self?.httpLogServer?.pushNetwork(safe)
-                self?.cloudRelay?.pushNetwork(safe)
-                guard let msg = try? XPMessage(type: .networkEvent, content: safe) else { return }
+                // The LAN viewer keeps real tokens so a copied cURL replays; the
+                // cloud relay redacts on its own queue (`XPCloudRelayClient.cloudSafe`).
+                self?.httpLogServer?.pushNetwork(entry)
+                self?.cloudRelay?.pushNetwork(entry)
+                guard let msg = try? XPMessage(type: .networkEvent, content: entry) else { return }
                 self?.broadcast(message: msg)
             }
             network.start()
@@ -394,11 +394,10 @@ public final class XpectorServer: @unchecked Sendable {
             if config.enableWebSocketCapture {
                 let ws = XPWebSocketCapture.shared
                 ws.onEvent = { [weak self] event in
-                    // Redact on egress — the buffer is raw for the on-device inspector.
-                    let safe = XPWebSocketCapture.redactedEvent(event)
-                    self?.httpLogServer?.pushWS(safe)
-                    self?.cloudRelay?.pushWS(safe)
-                    guard let msg = try? XPMessage(type: .wsEvent, content: safe) else { return }
+                    // Raw for the LAN viewer; the cloud relay redacts, as for network above.
+                    self?.httpLogServer?.pushWS(event)
+                    self?.cloudRelay?.pushWS(event)
+                    guard let msg = try? XPMessage(type: .wsEvent, content: event) else { return }
                     self?.broadcast(message: msg)
                 }
                 ws.start()

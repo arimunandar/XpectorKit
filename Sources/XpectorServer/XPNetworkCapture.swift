@@ -97,18 +97,18 @@ public final class XPNetworkCapture: @unchecked Sendable {
         var rules: [(NSRegularExpression, String)] = []
         // Fallback for non-JSON / truncated bodies: mask form & query style
         // `key=value`, plus JSON string AND scalar values (number/bool/null).
-        for key in sensitiveKeyNeedles {
-            let escaped = NSRegularExpression.escapedPattern(for: key)
-            if let r = try? NSRegularExpression(
-                pattern: "(\"[^\"]*\(escaped)[^\"]*\"\\s*:\\s*)(\"[^\"]*\"|-?\\d+(?:\\.\\d+)?|true|false|null)",
-                options: [.caseInsensitive]) {
-                rules.append((r, "$1\"<redacted>\""))
-            }
-            if let r = try? NSRegularExpression(
-                pattern: "([?&;]?\\b[\\w-]*\(escaped)[\\w-]*=)[^&\\s\"]*",
-                options: [.caseInsensitive]) {
-                rules.append((r, "$1<redacted>"))
-            }
+        // All needles share one alternation per pattern: bodies run to 256 KB, and
+        // one regex pass per needle (48 passes) took ~0.4 s on such a body.
+        let needles = sensitiveKeyNeedles.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        if let r = try? NSRegularExpression(
+            pattern: "(\"[^\"]*(?:\(needles))[^\"]*\"\\s*:\\s*)(\"[^\"]*\"|-?\\d+(?:\\.\\d+)?|true|false|null)",
+            options: [.caseInsensitive]) {
+            rules.append((r, "$1\"<redacted>\""))
+        }
+        if let r = try? NSRegularExpression(
+            pattern: "([?&;]?\\b[\\w-]*(?:\(needles))[\\w-]*=)[^&\\s\"]*",
+            options: [.caseInsensitive]) {
+            rules.append((r, "$1<redacted>"))
         }
         return rules
     }()
@@ -151,12 +151,25 @@ public final class XPNetworkCapture: @unchecked Sendable {
         return components.string ?? urlString
     }
 
-    /// Returns a copy of `entry` with credentials/secrets masked. Applied on
-    /// every *egress* path to a remote inspector (live stream + `recentEntries`)
-    /// — the in-app buffer itself stays raw so the on-device inspector shows
-    /// full fidelity (the data never leaves the device, like Wormholy).
+    /// Returns a copy of `entry` with credentials/secrets masked. Applied where
+    /// data leaves the device or the LAN: the cloud relay and the agent API.
+    /// The buffer, the LAN viewer and the on-device inspector stay raw, so a
+    /// cURL command copied from them replays with the real token.
     public static func redactedEntry(_ entry: XPNetworkEntry) -> XPNetworkEntry {
-        entry
+        XPNetworkEntry(
+            id: entry.id,
+            url: redactURL(entry.url),
+            method: entry.method,
+            statusCode: entry.statusCode,
+            requestHeaders: redactHeaders(entry.requestHeaders),
+            responseHeaders: redactHeaders(entry.responseHeaders),
+            requestBodyPreview: redactBody(entry.requestBodyPreview),
+            responseBodyPreview: redactBody(entry.responseBodyPreview),
+            durationMs: entry.durationMs,
+            bytesReceived: entry.bytesReceived,
+            error: entry.error,
+            timestamp: entry.timestamp
+        )
     }
 
     public func record(_ entry: XPNetworkEntry) {
@@ -191,8 +204,7 @@ public final class XPNetworkCapture: @unchecked Sendable {
             entries = Array(entries.suffix(limit))
         }
 
-        // Redact on the way out to the remote inspector.
-        return entries.map { Self.redactedEntry($0) }
+        return entries
     }
 
     // MARK: - In-app inspector access (raw, on-device only)
