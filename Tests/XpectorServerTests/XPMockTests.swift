@@ -1,0 +1,174 @@
+import XCTest
+import XpectorKit
+@testable import XpectorServer
+
+/// Mock rules answer a request with a fixture instead of the network, so a
+/// screen can be built before its backend exists.
+final class XPMockTests: XCTestCase {
+
+    /// Clear of `XPConstants.simulatorPortRange` and of the other server tests' ports.
+    private static let testPort: UInt16 = 51_963
+
+    override func tearDown() {
+        XPMockStore.shared.removeAll()
+        XPURLProtocolInterceptor.isActive = false
+        super.tearDown()
+    }
+
+    // MARK: - Matching
+
+    func testRuleMatchesMethodAndPath() {
+        let exact = rule(method: "GET", path: "/fund/gold/list")
+        XCTAssertTrue(exact.matches(method: "get", path: "/fund/gold/list"))
+        XCTAssertFalse(exact.matches(method: "POST", path: "/fund/gold/list"))
+        XCTAssertFalse(exact.matches(method: "GET", path: "/fund/gold/list/2"))
+
+        let anyMethodPrefix = rule(method: nil, path: "/fund/*")
+        XCTAssertTrue(anyMethodPrefix.matches(method: "POST", path: "/fund/gold/detail"))
+        XCTAssertFalse(anyMethodPrefix.matches(method: "GET", path: "/stock/list"))
+    }
+
+    func testNewestRuleWinsAndSamePathReplaces() throws {
+        let url = try XCTUnwrap(URL(string: "https://api.example.com/fund/gold/list?page=1"))
+        XPMockStore.shared.set(rule(id: "wide", method: nil, path: "/fund/*"))
+        XPMockStore.shared.set(rule(id: "first", method: "GET", path: "/fund/gold/list"))
+        XPMockStore.shared.set(rule(id: "second", method: "GET", path: "/fund/gold/list"))
+
+        XCTAssertEqual(XPMockStore.shared.all().map(\.id), ["wide", "second"])
+        XCTAssertEqual(XPMockStore.shared.match(method: "GET", url: url)?.id, "second")
+        XCTAssertEqual(XPMockStore.shared.all().last?.hits, 1)
+    }
+
+    // MARK: - Interceptor
+
+    func testInterceptorAnswersFromTheRuleWithoutTheNetwork() throws {
+        XPURLProtocolInterceptor.isActive = true
+        XPMockStore.shared.set(rule(id: "gold", method: "GET", path: "/fund/gold/list",
+                                    status: 201, body: #"{"items":[{"name":"Gold ETF"}]}"#))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [XPURLProtocolInterceptor.self]
+        let session = URLSession(configuration: config)
+        // `.invalid` never resolves, so an answer can only come from the rule.
+        let url = try XCTUnwrap(URL(string: "https://api.invalid/fund/gold/list"))
+
+        let done = expectation(description: "response")
+        var result: (Data?, HTTPURLResponse?, Error?)
+        session.dataTask(with: url) { data, response, error in
+            result = (data, response as? HTTPURLResponse, error)
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 5)
+
+        XCTAssertNil(result.2)
+        XCTAssertEqual(result.1?.statusCode, 201)
+        XCTAssertEqual(result.1?.value(forHTTPHeaderField: XPMockStore.headerName), "gold")
+        XCTAssertEqual(result.0.flatMap { String(data: $0, encoding: .utf8) }, #"{"items":[{"name":"Gold ETF"}]}"#)
+    }
+
+    // MARK: - Agent API
+
+    func testParseAcceptsJSONBodiesStringBodiesAndArrays() throws {
+        let data = Data(#"[{"path":"/a","body":{"x":1}},{"method":"post","path":"/b","status":500,"delayMs":20,"body":"oops"}]"#.utf8)
+        let rules = try XPHttpLogServer.parseMockRules(data)
+
+        XCTAssertEqual(rules.count, 2)
+        XCTAssertNil(rules[0].method)
+        XCTAssertEqual(rules[0].status, 200)
+        XCTAssertEqual(String(data: rules[0].body, encoding: .utf8), #"{"x":1}"#)
+        XCTAssertEqual(rules[1].method, "POST")
+        XCTAssertEqual(rules[1].status, 500)
+        XCTAssertEqual(rules[1].delayMs, 20)
+        XCTAssertEqual(String(data: rules[1].body, encoding: .utf8), "oops")
+
+        XCTAssertThrowsError(try XPHttpLogServer.parseMockRules(Data(#"{"path":"no-slash","body":1}"#.utf8)))
+        XCTAssertThrowsError(try XPHttpLogServer.parseMockRules(Data(#"{"path":"/a"}"#.utf8)))
+    }
+
+    func testWritesFromThisMachineWithTheHeaderChangeRules() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        server.start()
+        defer { server.stop() }
+
+        let rule = #"{"id":"r1","path":"/fund/gold/list","body":{"items":[]}}"#
+        let noHeader = try send("POST /api/mocks", body: rule)
+        XCTAssertTrue(noHeader.hasPrefix("HTTP/1.1 403"), noHeader)
+        XCTAssertTrue(XPMockStore.shared.all().isEmpty)
+
+        let added = try send("POST /api/mocks", headers: ["X-Xpector-Agent: 1"], body: rule)
+        XCTAssertTrue(added.hasPrefix("HTTP/1.1 200"), added)
+        XCTAssertEqual(XPMockStore.shared.all().map(\.id), ["r1"])
+
+        let listed = try send("GET /api/mocks?format=text")
+        XCTAssertTrue(listed.contains("r1 * /fund/gold/list -> 200"), listed)
+
+        let removed = try send("DELETE /api/mocks/r1", headers: ["X-Xpector-Agent: 1"])
+        XCTAssertTrue(removed.hasPrefix("HTTP/1.1 200"), removed)
+        XCTAssertTrue(XPMockStore.shared.all().isEmpty)
+    }
+
+    func testWritesFromAnotherMachineAreRefused() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { close(fds[1]) }
+
+        let request = XPHttpRequest(path: "/api/mocks", query: [:], method: "POST",
+                                    headers: ["x-xpector-agent": "1"],
+                                    body: Data(#"{"path":"/a","body":{}}"#.utf8), fromLoopback: false)
+        server.serveMocks(fds[0], request)
+
+        let response = readAll(fds[1])
+        XCTAssertTrue(response.hasPrefix("HTTP/1.1 403"), response)
+        XCTAssertTrue(XPMockStore.shared.all().isEmpty)
+    }
+
+    // MARK: - Helpers
+
+    private func rule(id: String = "r", method: String?, path: String,
+                      status: Int = 200, body: String = "{}") -> XPMockRule {
+        XPMockRule(id: id, method: method, path: path, status: status, body: Data(body.utf8), delayMs: 0)
+    }
+
+    private struct NotListening: Error {}
+
+    /// Sends one request over loopback and returns the whole response.
+    private func send(_ requestLine: String, headers: [String] = [], body: String = "") throws -> String {
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(Self.testPort).bigEndian
+        addr.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+
+        // The accept loop starts on a background thread; retry until it listens.
+        for _ in 0..<50 {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            let connected = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if connected == 0 {
+                let bodyBytes = Array(body.utf8)
+                let head = ([requestLine + " HTTP/1.1", "Host: localhost", "Content-Length: \(bodyBytes.count)"] + headers)
+                    .joined(separator: "\r\n") + "\r\n\r\n"
+                let bytes = Array(head.utf8) + bodyBytes
+                _ = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, bytes.count, 0) }
+                defer { close(fd) }
+                return readAll(fd)
+            }
+            close(fd)
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw NotListening()
+    }
+
+    private func readAll(_ fd: Int32) -> String {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recv(fd, &buffer, buffer.count, 0)
+            if n <= 0 { break }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}

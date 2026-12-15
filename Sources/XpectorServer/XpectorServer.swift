@@ -383,6 +383,7 @@ public final class XpectorServer: @unchecked Sendable {
             if config.enableAutomaticNetworkInterception {
                 URLProtocol.registerClass(XPURLProtocolInterceptor.self)
                 XPURLProtocolInterceptor.installSessionConfigSwizzle()
+                XPMockBadge.install()
             }
 
             // WebSocket capture is a separate event family (the Sockets tab).
@@ -551,6 +552,7 @@ public final class XpectorServer: @unchecked Sendable {
         // normal once the inspector disconnects.
         XPURLProtocolInterceptor.uninstallSessionConfigSwizzle()
         XPNetworkThrottleManager.shared.reset()
+        XPMockStore.shared.removeAll()
         snapshot.network?.stop()
         snapshot.network?.onEntry = nil
 

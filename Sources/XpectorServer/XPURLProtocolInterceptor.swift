@@ -9,6 +9,8 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
     private var capturedRequestBody: Data?
     private var startTime: CFAbsoluteTime = 0
     private var capturedResponse: HTTPURLResponse?
+    /// A delayed mock answer, cancelled when the load is torn down first.
+    private var mockWork: DispatchWorkItem?
 
     /// Guards `recordEntry` so one load yields exactly one captured entry no
     /// matter which terminal path runs first — the forwarding completion, an
@@ -172,6 +174,11 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
             mutable.httpBody = body
         }
 
+        if let url = mutable.url, let rule = XPMockStore.shared.match(method: mutable.httpMethod ?? "GET", url: url) {
+            serveMock(rule, url: url)
+            return
+        }
+
         let dispatchBlock = { [weak self] in
             guard let self else { return }
             self.dataTask = Self.forwardingSession.dataTask(with: mutable as URLRequest) { [weak self] data, response, error in
@@ -221,7 +228,37 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
         }
     }
 
+    /// Answers from a mock rule instead of the network. The response carries
+    /// `XPMockStore.headerName`, so the log shows it as a mock.
+    private func serveMock(_ rule: XPMockRule, url: URL) {
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: rule.status,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json", XPMockStore.headerName: rule.id]
+        )
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.capturedResponse = response
+            self.responseData = rule.body
+            self.recordEntry(error: nil)
+            if let response {
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            self.client?.urlProtocol(self, didLoad: rule.body)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if rule.delayMs > 0 {
+            mockWork = work
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(rule.delayMs), execute: work)
+        } else {
+            work.perform()
+        }
+    }
+
     override func stopLoading() {
+        mockWork?.cancel()
+        mockWork = nil
         dataTask?.cancel()
         dataTask = nil
         // The URL loading system also calls this when it tears a load down

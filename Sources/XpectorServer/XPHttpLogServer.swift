@@ -264,12 +264,13 @@ final class XPHttpLogServer: @unchecked Sendable {
                 }
             }
             guard cfd >= 0 else { continue }
+            let fromLoopback = clientAddr.sin_addr.s_addr == INADDR_LOOPBACK.bigEndian
 
             var noSigPipe: Int32 = 1
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             Thread.detachNewThread { [weak self] in
-                self?.handleClient(cfd)
+                self?.handleClient(cfd, fromLoopback: fromLoopback)
             }
         }
     }
@@ -306,8 +307,8 @@ final class XPHttpLogServer: @unchecked Sendable {
 
     // MARK: - HTTP
 
-    private func handleClient(_ fd: Int32) {
-        guard let request = readRequestPath(fd) else { close(fd); return }
+    private func handleClient(_ fd: Int32, fromLoopback: Bool) {
+        guard let request = readRequest(fd, fromLoopback: fromLoopback) else { close(fd); return }
 
         let path = request.path
 
@@ -465,8 +466,9 @@ final class XPHttpLogServer: @unchecked Sendable {
         }
     }
 
-    /// Reads the request line + headers up to `\r\n\r\n` and returns the path.
-    private func readRequestPath(_ fd: Int32) -> XPHttpRequest? {
+    /// Reads the request line + headers up to `\r\n\r\n`, and the body of a
+    /// mock write.
+    private func readRequest(_ fd: Int32, fromLoopback: Bool) -> XPHttpRequest? {
         var data = Data()
         var byte: UInt8 = 0
         // Bound the header read so an unauthenticated peer can't stream
@@ -488,16 +490,46 @@ final class XPHttpLogServer: @unchecked Sendable {
         guard let firstLine = headLines.first else { return nil }
 
         let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2, parts[0] == "GET" else { return nil }
+        guard parts.count >= 2 else { return nil }
 
         // Split path from query. Viewer routes ignore the query; the agent API
         // (`/api/…`) reads it for filters, cursors and limits.
+        let method = String(parts[0])
         let rawTarget = String(parts[1])
         let split = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
         let path = String(split.first ?? "")
         let query = split.count > 1 ? Self.parseQuery(String(split[1])) : [:]
-        return XPHttpRequest(path: path, query: query)
+
+        // Everything is GET except mock rules, the one thing a client can change.
+        let isMockRoute = path == "/api/mocks" || path.hasPrefix("/api/mocks/")
+        guard method == "GET" || (isMockRoute && (method == "POST" || method == "DELETE")) else { return nil }
+
+        var headers: [String: String] = [:]
+        for line in headLines.dropFirst().first?.split(separator: "\r\n") ?? [] {
+            let kv = line.split(separator: ":", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            headers[kv[0].trimmingCharacters(in: .whitespaces).lowercased()] = kv[1].trimmingCharacters(in: .whitespaces)
+        }
+
+        var body = Data()
+        if method == "POST" {
+            let length = Int(headers["content-length"] ?? "") ?? 0
+            guard length <= Self.maxMockBodyBytes else { return nil }
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            while body.count < length {
+                let n = recv(fd, &buffer, min(buffer.count, length - body.count), 0)
+                if n <= 0 { return nil }
+                body.append(contentsOf: buffer[0..<n])
+            }
+        }
+
+        return XPHttpRequest(path: path, query: query, method: method, headers: headers,
+                             body: body, fromLoopback: fromLoopback)
     }
+
+    /// A fixture for a whole screen fits easily; the cap keeps a peer from
+    /// streaming unbounded bytes into memory.
+    static let maxMockBodyBytes = 1024 * 1024
 
     /// Parses `a=1&b=hello%20world` into a dictionary, percent-decoding both
     /// sides and treating `+` as a space (form encoding). A bare `flag` (no
