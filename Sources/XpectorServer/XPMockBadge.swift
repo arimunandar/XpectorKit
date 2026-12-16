@@ -6,6 +6,8 @@ final class XPMockBadge {
     static let shared = XPMockBadge()
 
     private static let height: CGFloat = 20
+    /// UIKit's standard tab bar, which the badge stays above.
+    private static let tabBarHeight: CGFloat = 49
 
     private var window: UIWindow?
     private weak var label: UILabel?
@@ -40,8 +42,12 @@ final class XPMockBadge {
     /// follows the scene itself.
     private func layout() {
         guard let window, let scene = window.windowScene else { return }
-        let top = scene.statusBarManager?.statusBarFrame.maxY ?? 0
-        window.frame = CGRect(x: 0, y: top, width: scene.coordinateSpace.bounds.width, height: Self.height)
+        // Bottom-left, above a tab bar: the top holds the header's buttons and the Dynamic
+        // Island on most screens, and floating buttons sit bottom-right.
+        let bounds = scene.coordinateSpace.bounds
+        let bottomInset = scene.windows.first { $0 !== window }?.safeAreaInsets.bottom ?? 0
+        let top = bounds.height - bottomInset - Self.tabBarHeight - Self.height - 8
+        window.frame = CGRect(x: 0, y: top, width: bounds.width, height: Self.height)
     }
 
     private func followGeometry(of scene: UIWindowScene) {
@@ -73,11 +79,11 @@ final class XPMockBadge {
         root.view.addSubview(label)
         NSLayoutConstraint.activate([
             label.centerYAnchor.constraint(equalTo: root.view.centerYAnchor),
-            label.centerXAnchor.constraint(equalTo: root.view.centerXAnchor),
+            label.leadingAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
         ])
 
-        // A strip just below the status bar, not a full-screen window: a window
-        // over the status bar can take over its style. Above alerts, and deaf to
+        // A strip, not a full-screen window: a window over the status bar can
+        // take over its style. Above alerts, and deaf to
         // touches, so the app underneath works as usual.
         let window = UIWindow(windowScene: scene)
         window.windowLevel = .alert + 1
