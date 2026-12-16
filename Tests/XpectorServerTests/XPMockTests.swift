@@ -206,6 +206,89 @@ final class XPMockTests: XCTestCase {
         }
     }
 
+    // MARK: - Presets
+
+    func testParseReadsPresetsAndRefusesFieldsTheyDoNotUse() throws {
+        let data = Data(#"[{"path":"/a","preset":"timeout","delayMs":300},{"path":"/b","preset":"malformed","status":500},{"path":"/c","preset":"passthrough","delayMs":2000}]"#.utf8)
+        let rules = try XPHttpLogServer.parseMockRules(data)
+
+        XCTAssertEqual(rules.map(\.preset), [.timeout, .malformed, .passthrough])
+        XCTAssertEqual(rules[0].delayMs, 300)
+        XCTAssertEqual(rules[1].status, 500)
+        XCTAssertEqual(rules[1].body, XPMockRule.malformedBody)
+        XCTAssertEqual(rules[2].delayMs, 2000)
+
+        for rule in [#"{"path":"/a","preset":"slow"}"#,
+                     #"{"path":"/a","preset":"timeout","body":{}}"#,
+                     #"{"path":"/a","preset":"passthrough","status":500}"#,
+                     #"{"path":"/a","preset":"malformed","body":"x"}"#] {
+            XCTAssertThrowsError(try XPHttpLogServer.parseMockRules(Data(rule.utf8)), rule)
+        }
+    }
+
+    func testTimeoutPresetFailsAfterTheDelayAndIsLoggedAsMock() throws {
+        XPURLProtocolInterceptor.isActive = true
+        XPMockStore.shared.set(XPMockRule(id: "late", method: nil, path: "/late", status: 200,
+                                          body: Data(), delayMs: 200, preset: .timeout))
+        let entries = captureEntries()
+        defer { entries.stop() }
+        let url = try XCTUnwrap(URL(string: "https://api.invalid/late"))
+
+        let start = Date()
+        let (data, response, error) = try load(url)
+        XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.2)
+        XCTAssertNil(response)
+        XCTAssertNil(data)
+        XCTAssertEqual(entries.mockIds(), ["late"])
+    }
+
+    func testMalformedPresetServesBodyNoJSONDecoderAccepts() throws {
+        XPURLProtocolInterceptor.isActive = true
+        XPMockStore.shared.set(XPMockRule(id: "bad", method: nil, path: "/bad", status: 500,
+                                          body: XPMockRule.malformedBody, delayMs: 0, preset: .malformed))
+        let url = try XCTUnwrap(URL(string: "https://api.invalid/bad"))
+
+        let (data, response, error) = try load(url)
+        XCTAssertNil(error)
+        XCTAssertEqual(response?.statusCode, 500)
+        let body = try XCTUnwrap(data)
+        XCTAssertThrowsError(try JSONSerialization.jsonObject(with: body))
+    }
+
+    func testPassthroughPresetGetsTheRealAnswerAfterTheDelay() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        server.start()
+        defer { server.stop() }
+        _ = try send("GET /api")  // waits until the server listens
+
+        XPURLProtocolInterceptor.isActive = true
+        XPMockStore.shared.set(XPMockRule(id: "slow", method: "GET", path: "/api", status: 200,
+                                          body: Data(), delayMs: 300, preset: .passthrough))
+        let entries = captureEntries()
+        defer { entries.stop() }
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(Self.testPort)/api?format=text"))
+
+        let start = Date()
+        let (data, response, error) = try load(url)
+        XCTAssertNil(error)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.3)
+        XCTAssertEqual(response?.statusCode, 200)
+        XCTAssertTrue(data.flatMap { String(data: $0, encoding: .utf8) }?.contains("xpector agent API") == true)
+        XCTAssertEqual(entries.mockIds(), ["slow"])
+    }
+
+    func testCancellingAPassthroughDuringItsDelayGivesAnError() throws {
+        XPURLProtocolInterceptor.isActive = true
+        XPMockStore.shared.set(XPMockRule(id: "slow", method: nil, path: "/slow", status: 200,
+                                          body: Data(), delayMs: 500, preset: .passthrough))
+        let url = try XCTUnwrap(URL(string: "https://api.invalid/slow"))
+
+        let (data, _, error) = try load(url, cancelAfter: 0.05)
+        XCTAssertEqual((error as? URLError)?.code, .cancelled)
+        XCTAssertNil(data)
+    }
+
     // MARK: - Helpers
 
     /// Loads `url` through the interceptor alone, optionally cancelling it.
@@ -230,6 +313,36 @@ final class XPMockTests: XCTestCase {
                       status: Int = 200, body: String = "{}") -> XPMockRule {
         XPMockRule(id: id, method: method, path: path, status: status, body: Data(body.utf8), delayMs: 0)
     }
+
+    /// Collects the network log's entries until `stop`.
+    private final class EntryRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [XPNetworkEntry] = []
+        private var observer: UUID?
+
+        init() {
+            XPNetworkCapture.shared.start()
+            observer = XPNetworkCapture.shared.addObserver { [weak self] entry in
+                guard let self else { return }
+                self.lock.lock()
+                self.entries.append(entry)
+                self.lock.unlock()
+            }
+        }
+
+        func mockIds() -> [String?] {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries.map(XPHttpLogServer.mockRuleId(of:))
+        }
+
+        func stop() {
+            if let observer { XPNetworkCapture.shared.removeObserver(observer) }
+            XPNetworkCapture.shared.stop()
+        }
+    }
+
+    private func captureEntries() -> EntryRecorder { EntryRecorder() }
 
     private struct NotListening: Error {}
 

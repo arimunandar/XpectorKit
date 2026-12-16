@@ -207,7 +207,7 @@ extension XPHttpLogServer {
                          returns: "Current screen as JPEG, or base64 JSON for tool transports."),
                 Endpoint(path: "/api/mocks",
                          params: "format",
-                         returns: "Mock rules. POST a rule or an array {method?, path, status?, delayMs?, body} to add; DELETE clears all, DELETE /api/mocks/<id> one."),
+                         returns: "Mock rules. POST a rule or an array {method?, path, status?, delayMs?, body} to add; DELETE clears all, DELETE /api/mocks/<id> one. Instead of body, preset: timeout (fails after delayMs), malformed (status with broken JSON) or passthrough (the real server, delayMs later)."),
             ],
             notes: [
                 "Read-only except /api/mocks: POST and DELETE there need a request from this machine with the header X-Xpector-Agent: 1. Rules live until the app relaunches.",
@@ -1111,6 +1111,7 @@ extension XPHttpLogServer {
         let path: String
         let status: Int
         let delayMs: Int
+        let preset: String?
         let bodyBytes: Int
         let hits: Int
     }
@@ -1197,10 +1198,19 @@ extension XPHttpLogServer {
     private func writeMockList(_ fd: Int32, _ request: XPHttpRequest) {
         let items = XPMockStore.shared.all().map {
             MockItem(id: $0.id, method: $0.method ?? "*", path: $0.path, status: $0.status,
-                     delayMs: $0.delayMs, bodyBytes: $0.body.count, hits: $0.hits)
+                     delayMs: $0.delayMs, preset: $0.preset?.rawValue, bodyBytes: $0.body.count, hits: $0.hits)
         }
         if request.wantsText {
-            let lines = items.map { "\($0.id) \($0.method) \($0.path) -> \($0.status), \($0.bodyBytes) bytes, \($0.hits) hits" }
+            let lines = items.map { item in
+                let answer: String
+                switch item.preset {
+                case "timeout": answer = "timeout after \(item.delayMs)ms"
+                case "passthrough": answer = "real server after \(item.delayMs)ms"
+                case "malformed": answer = "\(item.status), malformed body"
+                default: answer = "\(item.status), \(item.bodyBytes) bytes"
+                }
+                return "\(item.id) \(item.method) \(item.path) -> \(answer), \(item.hits) hits"
+            }
             writeAgentText(fd, lines.isEmpty ? "no mock rules" : lines.joined(separator: "\n"))
         } else {
             writeAgentList(fd, items: items, page: nil)
@@ -1222,7 +1232,8 @@ extension XPHttpLogServer {
     }
 
     /// Reads one rule object or an array of them. `body` may be any JSON value
-    /// (served as is) or a string (served as its UTF-8 bytes).
+    /// (served as is) or a string (served as its UTF-8 bytes). A rule with a
+    /// `preset` has no body; timeout and passthrough have no status either.
     static func parseMockRules(_ data: Data) throws -> [XPMockRule] {
         let json = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         let objects: [Any] = (json as? [Any]) ?? [json]
@@ -1233,15 +1244,29 @@ extension XPHttpLogServer {
             guard let path = object["path"] as? String, path.hasPrefix("/") else {
                 throw MockRuleError(description: "Each rule needs a path that starts with /.")
             }
-            guard let bodyValue = object["body"] else {
-                throw MockRuleError(description: "Rule \(path) has no body.")
+            let preset = try field(object, "preset", as: String.self, rule: path).map { name in
+                guard let preset = XPMockRule.Preset(rawValue: name) else {
+                    throw MockRuleError(description: "Rule \(path): preset must be timeout, malformed or passthrough.")
+                }
+                return preset
             }
 
             let body: Data
-            if let text = bodyValue as? String {
-                body = Data(text.utf8)
+            if let preset {
+                let unused = preset == .malformed ? ["body"] : ["body", "status"]
+                if let key = unused.first(where: { object[$0] != nil }) {
+                    throw MockRuleError(description: "Rule \(path): a \(preset.rawValue) rule takes no \(key).")
+                }
+                body = preset == .malformed ? XPMockRule.malformedBody : Data()
             } else {
-                body = try JSONSerialization.data(withJSONObject: bodyValue, options: [.fragmentsAllowed])
+                guard let bodyValue = object["body"] else {
+                    throw MockRuleError(description: "Rule \(path) has no body.")
+                }
+                if let text = bodyValue as? String {
+                    body = Data(text.utf8)
+                } else {
+                    body = try JSONSerialization.data(withJSONObject: bodyValue, options: [.fragmentsAllowed])
+                }
             }
             let method = try field(object, "method", as: String.self, rule: path)?.uppercased()
             return XPMockRule(
@@ -1250,7 +1275,8 @@ extension XPHttpLogServer {
                 path: path,
                 status: try field(object, "status", as: Int.self, rule: path) ?? 200,
                 body: body,
-                delayMs: max(0, try field(object, "delayMs", as: Int.self, rule: path) ?? 0)
+                delayMs: max(0, try field(object, "delayMs", as: Int.self, rule: path) ?? 0),
+                preset: preset
             )
         }
     }

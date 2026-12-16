@@ -1,8 +1,21 @@
 import Foundation
 
 /// One fake response: a request whose method and path match gets `body` back
-/// instead of reaching the network.
+/// instead of reaching the network, or the behaviour its `preset` names.
 struct XPMockRule: Sendable, Equatable {
+    /// Answers a rule gives besides a fixed body.
+    enum Preset: String, Sendable {
+        /// No response: the load fails with a timeout after `delayMs`.
+        case timeout
+        /// `status` with a body that is not valid JSON, for the parse-error state.
+        case malformed
+        /// The real server answers, `delayMs` later, for the loading state.
+        case passthrough
+    }
+
+    /// Cut off mid-object, so every JSON decoder rejects it.
+    static let malformedBody = Data(#"{"xpector":"malformed","#.utf8)
+
     let id: String
     /// Upper-cased HTTP method; nil matches any method.
     let method: String?
@@ -12,6 +25,7 @@ struct XPMockRule: Sendable, Equatable {
     let status: Int
     let body: Data
     let delayMs: Int
+    var preset: Preset?
     var hits = 0
 
     func matches(method requestMethod: String, path requestPath: String) -> Bool {
