@@ -260,6 +260,8 @@ final class XPMockTests: XCTestCase {
         XCTAssertEqual(XPMockCase.timeout.rule(for: entry)?.preset, .timeout)
         XCTAssertEqual(XPMockCase.malformed.rule(for: entry)?.body, XPMockRule.malformedBody)
         XCTAssertEqual(XPMockCase.serverError.rule(for: entry)?.status, 500)
+        XCTAssertEqual(XPMockCase.empty.rule(for: entry)?.status, 200)
+        XCTAssertEqual(XPMockCase.businessError.rule(for: entry)?.status, 200)
 
         // The log keeps only the first 256 KB of a body: replaying that would fake a parse error.
         let cut = XPNetworkEntry(url: entry.url, method: "POST", statusCode: 200, requestHeaders: [:], responseHeaders: [:],
@@ -267,6 +269,18 @@ final class XPMockTests: XCTestCase {
                                  bytesReceived: 400_000, error: nil)
         XCTAssertNil(XPMockCase.sameResponse.rule(for: cut))
         XCTAssertNotNil(XPMockCase.timeout.rule(for: cut))
+    }
+
+    func testEmptyAndBusinessErrorBodiesAreTheAppEnvelope() throws {
+        let empty = try XCTUnwrap(JSONSerialization.jsonObject(with: XPMockCase.emptyBody) as? [String: Any])
+        XCTAssertEqual(empty["status"] as? Int, 0)
+        let list = try XCTUnwrap((empty["data"] as? [String: Any])?["list"] as? [Any])
+        XCTAssertTrue(list.isEmpty)
+
+        let error = try XCTUnwrap(JSONSerialization.jsonObject(with: XPMockCase.businessErrorBody) as? [String: Any])
+        XCTAssertEqual(error["status"] as? Int, 1)
+        XCTAssertEqual(error["errorCode"] as? String, "500")
+        XCTAssertTrue(error["data"] is NSNull)
     }
 
     func testMalformedPresetServesBodyNoJSONDecoderAccepts() throws {

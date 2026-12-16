@@ -110,14 +110,27 @@ final class XPMockStore: @unchecked Sendable {
 /// The answers the on-device inspector offers for a request it captured, so a
 /// tester can pick a screen state on the device without the agent API.
 enum XPMockCase: CaseIterable {
-    case sameResponse, slow, timeout, malformed, serverError
+    case sameResponse, empty, businessError, slow, timeout, malformed, serverError
 
     /// How long the slow and timeout cases wait.
     static let delayMs = 3000
 
+    /// HTTP 200 with `status` 0 and no rows, for the empty state. `data` holds a
+    /// `list` key because nearly every list endpoint nests its rows there.
+    /// Same bytes as the Android inspector's and the CLI's `empty` preset.
+    static let emptyBody = Data(#"{"status":0,"errorCode":null,"message":"success","data":{"list":[]}}"#.utf8)
+
+    /// HTTP 200 with `status` 1: the app's envelope reads a non-zero status as a
+    /// business error. Same bytes as the Android inspector's `bizerror` preset.
+    static let businessErrorBody = Data(
+        #"{"status":1,"errorCode":"500","message":"Mocked business error (code 500)","data":null}"#.utf8
+    )
+
     var title: String {
         switch self {
         case .sameResponse: return "This response (freeze it)"
+        case .empty: return "Empty list"
+        case .businessError: return "Business error (status 1)"
         case .slow: return "Slow: real server after 3 s"
         case .timeout: return "Timeout after 3 s"
         case .malformed: return "Broken JSON"
@@ -142,6 +155,11 @@ enum XPMockCase: CaseIterable {
                   Int64(text.utf8.count) == entry.bytesReceived else { return nil }
             return XPMockRule(id: id, method: key.method, path: key.path, status: entry.statusCode,
                               body: Data(text.utf8), delayMs: 0)
+        case .empty:
+            return XPMockRule(id: id, method: key.method, path: key.path, status: 200, body: Self.emptyBody, delayMs: 0)
+        case .businessError:
+            return XPMockRule(id: id, method: key.method, path: key.path, status: 200,
+                              body: Self.businessErrorBody, delayMs: 0)
         case .slow:
             return XPMockRule(id: id, method: key.method, path: key.path, status: 200, body: Data(),
                               delayMs: Self.delayMs, preset: .passthrough)
