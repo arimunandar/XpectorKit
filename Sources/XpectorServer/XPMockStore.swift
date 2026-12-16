@@ -1,4 +1,5 @@
 import Foundation
+import XpectorKit
 
 /// One fake response: a request whose method and path match gets `body` back
 /// instead of reaching the network, or the behaviour its `preset` names.
@@ -103,5 +104,55 @@ final class XPMockStore: @unchecked Sendable {
         }
         rules[index].hits += 1
         return rules[index]
+    }
+}
+
+/// The answers the on-device inspector offers for a request it captured, so a
+/// tester can pick a screen state on the device without the agent API.
+enum XPMockCase: CaseIterable {
+    case sameResponse, slow, timeout, malformed, serverError
+
+    /// How long the slow and timeout cases wait.
+    static let delayMs = 3000
+
+    var title: String {
+        switch self {
+        case .sameResponse: return "This response (freeze it)"
+        case .slow: return "Slow: real server after 3 s"
+        case .timeout: return "Timeout after 3 s"
+        case .malformed: return "Broken JSON"
+        case .serverError: return "Server error 500"
+        }
+    }
+
+    /// The method and path a rule for `entry` matches, as `XPMockStore.match` reads them.
+    static func key(for entry: XPNetworkEntry) -> (method: String, path: String)? {
+        guard let path = URLComponents(string: entry.url)?.path, !path.isEmpty else { return nil }
+        return (entry.method.uppercased(), path)
+    }
+
+    /// Nil when `entry` has no path, or for `sameResponse` when the log holds
+    /// only part of the body or none: replaying a cut body would fake a parse error.
+    func rule(for entry: XPNetworkEntry) -> XPMockRule? {
+        guard let key = Self.key(for: entry) else { return nil }
+        let id = "device \(key.method) \(key.path)"
+        switch self {
+        case .sameResponse:
+            guard entry.statusCode > 0, let text = entry.responseBodyPreview,
+                  Int64(text.utf8.count) == entry.bytesReceived else { return nil }
+            return XPMockRule(id: id, method: key.method, path: key.path, status: entry.statusCode,
+                              body: Data(text.utf8), delayMs: 0)
+        case .slow:
+            return XPMockRule(id: id, method: key.method, path: key.path, status: 200, body: Data(),
+                              delayMs: Self.delayMs, preset: .passthrough)
+        case .timeout:
+            return XPMockRule(id: id, method: key.method, path: key.path, status: 200, body: Data(),
+                              delayMs: Self.delayMs, preset: .timeout)
+        case .malformed:
+            return XPMockRule(id: id, method: key.method, path: key.path, status: 200,
+                              body: XPMockRule.malformedBody, delayMs: 0, preset: .malformed)
+        case .serverError:
+            return XPMockRule(id: id, method: key.method, path: key.path, status: 500, body: Data(), delayMs: 0)
+        }
     }
 }

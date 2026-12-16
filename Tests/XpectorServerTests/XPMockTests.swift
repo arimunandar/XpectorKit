@@ -243,6 +243,32 @@ final class XPMockTests: XCTestCase {
         XCTAssertEqual(entries.mockIds(), ["late"])
     }
 
+    func testDeviceMockCasesBuildOneRuleForTheRequestsMethodAndPath() {
+        let body = #"{"data":[1,2]}"#
+        let entry = XPNetworkEntry(url: "https://api.example.com/stocks/list?size=10", method: "post", statusCode: 201,
+                                   requestHeaders: [:], responseHeaders: [:], requestBodyPreview: nil,
+                                   responseBodyPreview: body, durationMs: 12, bytesReceived: Int64(body.utf8.count), error: nil)
+
+        let same = XPMockCase.sameResponse.rule(for: entry)
+        XCTAssertEqual(same?.method, "POST")
+        XCTAssertEqual(same?.path, "/stocks/list")
+        XCTAssertEqual(same?.status, 201)
+        XCTAssertEqual(same?.body, Data(body.utf8))
+        XCTAssertNil(same?.preset)
+        XCTAssertEqual(XPMockCase.slow.rule(for: entry)?.preset, .passthrough)
+        XCTAssertEqual(XPMockCase.slow.rule(for: entry)?.delayMs, 3000)
+        XCTAssertEqual(XPMockCase.timeout.rule(for: entry)?.preset, .timeout)
+        XCTAssertEqual(XPMockCase.malformed.rule(for: entry)?.body, XPMockRule.malformedBody)
+        XCTAssertEqual(XPMockCase.serverError.rule(for: entry)?.status, 500)
+
+        // The log keeps only the first 256 KB of a body: replaying that would fake a parse error.
+        let cut = XPNetworkEntry(url: entry.url, method: "POST", statusCode: 200, requestHeaders: [:], responseHeaders: [:],
+                                 requestBodyPreview: nil, responseBodyPreview: body, durationMs: 12,
+                                 bytesReceived: 400_000, error: nil)
+        XCTAssertNil(XPMockCase.sameResponse.rule(for: cut))
+        XCTAssertNotNil(XPMockCase.timeout.rule(for: cut))
+    }
+
     func testMalformedPresetServesBodyNoJSONDecoderAccepts() throws {
         XPURLProtocolInterceptor.isActive = true
         XPMockStore.shared.set(XPMockRule(id: "bad", method: nil, path: "/bad", status: 500,
