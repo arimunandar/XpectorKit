@@ -27,6 +27,7 @@ struct XPMockRule: Sendable, Equatable {
     let body: Data
     let delayMs: Int
     var preset: Preset?
+    var contentType = "application/json"
     var hits = 0
 
     func matches(method requestMethod: String, path requestPath: String) -> Bool {
@@ -153,8 +154,9 @@ enum XPMockCase: CaseIterable {
         case .sameResponse:
             guard entry.statusCode > 0, let text = entry.responseBodyPreview,
                   Int64(text.utf8.count) == entry.bytesReceived else { return nil }
+            let contentType = entry.responseHeaders.first { $0.key.lowercased() == "content-type" }?.value
             return XPMockRule(id: id, method: key.method, path: key.path, status: entry.statusCode,
-                              body: Data(text.utf8), delayMs: 0)
+                              body: Data(text.utf8), delayMs: 0, contentType: contentType ?? "application/json")
         case .empty:
             return XPMockRule(id: id, method: key.method, path: key.path, status: 200, body: Self.emptyBody, delayMs: 0)
         case .businessError:

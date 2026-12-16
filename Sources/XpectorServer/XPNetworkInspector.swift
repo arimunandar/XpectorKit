@@ -199,7 +199,7 @@ struct XPNetworkEntryDetail: View {
 
     private func readActiveMock() {
         guard let key = XPMockCase.key(for: entry) else { activeMock = nil; return }
-        activeMock = XPMockStore.shared.all().last { $0.method == key.method && $0.path == key.path }
+        activeMock = XPMockStore.shared.all().last { $0.matches(method: key.method, path: key.path) }
     }
 
     @ViewBuilder private var tabContent: some View {

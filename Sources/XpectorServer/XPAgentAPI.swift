@@ -1156,6 +1156,8 @@ extension XPHttpLogServer {
         }
         guard allowsMockWrite(fd, request) else { return }
 
+        // The request path is still percent-encoded; a Mock-menu id holds spaces and slashes.
+        let id = id.removingPercentEncoding ?? id
         if XPMockStore.shared.remove(id: id) {
             writeMockList(fd, request)
         } else {
@@ -1237,7 +1239,8 @@ extension XPHttpLogServer {
     static func parseMockRules(_ data: Data) throws -> [XPMockRule] {
         let json = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         let objects: [Any] = (json as? [Any]) ?? [json]
-        return try objects.map { item in
+        let rawBodies = Self.rawBodies(data)
+        return try objects.enumerated().map { index, item in
             guard let object = item as? [String: Any] else {
                 throw MockRuleError(description: "Each rule must be a JSON object.")
             }
@@ -1262,22 +1265,97 @@ extension XPHttpLogServer {
                 guard let bodyValue = object["body"] else {
                     throw MockRuleError(description: "Rule \(path) has no body.")
                 }
+                let raw = index < rawBodies.count ? rawBodies[index] : nil
                 if let text = bodyValue as? String {
                     body = Data(text.utf8)
+                } else if let raw, let reparsed = try? JSONSerialization.jsonObject(with: raw, options: [.fragmentsAllowed]),
+                          (reparsed as AnyObject).isEqual(bodyValue) {
+                    body = raw
                 } else {
                     body = try JSONSerialization.data(withJSONObject: bodyValue, options: [.fragmentsAllowed])
                 }
+            }
+            let status = try field(object, "status", as: Int.self, rule: path) ?? 200
+            guard (100...599).contains(status) else {
+                throw MockRuleError(description: "Rule \(path): status must be from 100 to 599.")
             }
             let method = try field(object, "method", as: String.self, rule: path)?.uppercased()
             return XPMockRule(
                 id: try field(object, "id", as: String.self, rule: path) ?? String(UUID().uuidString.prefix(8)).lowercased(),
                 method: method == "*" ? nil : method,
                 path: path,
-                status: try field(object, "status", as: Int.self, rule: path) ?? 200,
+                status: status,
                 body: body,
                 delayMs: max(0, try field(object, "delayMs", as: Int.self, rule: path) ?? 0),
                 preset: preset
             )
+        }
+    }
+
+    /// The bytes of each rule's `body` value as sent, in rule order, nil where a
+    /// rule has none. Parsing and re-encoding a body turns 3810.1 into
+    /// 3810.0999999999999, which breaks an app that decodes prices as `Decimal`.
+    /// Reads JSON that `JSONSerialization` already accepted.
+    static func rawBodies(_ data: Data) -> [Data?] {
+        let bytes = [UInt8](data)
+        var i = 0
+        func at(_ char: Unicode.Scalar) -> Bool { i < bytes.count && bytes[i] == UInt8(ascii: char) }
+        func slice(from start: Int) -> Data { Data(bytes[min(start, bytes.count)..<min(i, bytes.count)]) }
+        func skipSpace() {
+            while i < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[i]) { i += 1 }
+        }
+        func skipString() {
+            i += 1
+            while i < bytes.count, !at("\"") { i += at("\\") ? 2 : 1 }
+            i += 1
+        }
+        func skipValue() {
+            if at("\"") { return skipString() }
+            guard at("{") || at("[") else {
+                while i < bytes.count, !Array(",}] \t\n\r".utf8).contains(bytes[i]) { i += 1 }
+                return
+            }
+            var depth = 0
+            repeat {
+                if at("\"") { skipString(); continue }
+                if at("{") || at("[") { depth += 1 }
+                if at("}") || at("]") { depth -= 1 }
+                i += 1
+            } while depth > 0 && i < bytes.count
+        }
+        func bodyOfObject() -> Data? {
+            i += 1
+            var body: Data?
+            while true {
+                skipSpace()
+                guard i < bytes.count, !at("}") else { i += 1; return body }
+                let keyStart = i
+                skipString()
+                let key = try? JSONSerialization.jsonObject(with: slice(from: keyStart), options: [.fragmentsAllowed])
+                skipSpace()
+                i += 1 // the colon
+                skipSpace()
+                let valueStart = i
+                skipValue()
+                if key as? String == "body" { body = slice(from: valueStart) }
+                skipSpace()
+                if at(",") { i += 1 }
+            }
+        }
+
+        skipSpace()
+        if at("{") { return [bodyOfObject()] }
+        guard at("[") else { return [] }
+        i += 1
+        var bodies: [Data?] = []
+        while true {
+            skipSpace()
+            guard i < bytes.count, !at("]") else { return bodies }
+            let start = i
+            if at("{") { bodies.append(bodyOfObject()) } else { skipValue(); bodies.append(nil) }
+            skipSpace()
+            if at(",") { i += 1 }
+            if i == start { return bodies }
         }
     }
 }

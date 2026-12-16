@@ -8,6 +8,7 @@ final class XPMockTests: XCTestCase {
 
     /// Clear of `XPConstants.simulatorPortRange` and of the other server tests' ports.
     private static let testPort: UInt16 = 51_963
+    private static let clientTimeout: TimeInterval = 10
 
     override func tearDown() {
         XPMockStore.shared.removeAll()
@@ -106,6 +107,35 @@ final class XPMockTests: XCTestCase {
         XCTAssertTrue(XPMockStore.shared.all().isEmpty)
     }
 
+    func testMockMenuRuleIsDeletedByItsPercentEncodedId() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        server.start()
+        defer { server.stop() }
+        let entry = XPNetworkEntry(url: "https://api.example.com/fund/gold/list", method: "GET", statusCode: 200,
+                                   requestHeaders: [:], responseHeaders: [:], requestBodyPreview: nil,
+                                   responseBodyPreview: nil, durationMs: 1, bytesReceived: 0, error: nil)
+        XPMockStore.shared.set(try XCTUnwrap(XPMockCase.empty.rule(for: entry)))
+
+        let removed = try send("DELETE /api/mocks/device%20GET%20%2Ffund%2Fgold%2Flist", headers: ["X-Xpector-Agent: 1"])
+        XCTAssertTrue(removed.hasPrefix("HTTP/1.1 200"), removed)
+        XCTAssertTrue(XPMockStore.shared.all().isEmpty)
+    }
+
+    func testAPeerThatStallsMidRequestIsDisconnected() throws {
+        let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
+        server.start()
+        defer { server.stop() }
+
+        // Promises 10 body bytes and sends 3.
+        let start = Date()
+        let response = try send("POST /api/mocks", headers: ["X-Xpector-Agent: 1"], body: "abc", contentLength: 10)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(response, "")
+        XCTAssertGreaterThanOrEqual(elapsed, Double(XPHttpLogServer.requestReceiveTimeout.tv_sec) - 0.5)
+        XCTAssertLessThan(elapsed, Self.clientTimeout - 1, "The server kept the stalled connection open.")
+        XCTAssertTrue(XPMockStore.shared.all().isEmpty)
+    }
+
     func testWritesFromAnotherMachineAreRefused() throws {
         let server = XPHttpLogServer(port: Self.testPort, recentLogs: { [] })
         var fds: [Int32] = [0, 0]
@@ -198,6 +228,23 @@ final class XPMockTests: XCTestCase {
         XCTAssertNil(data)
     }
 
+    func testJSONBodyIsServedByteForByte() throws {
+        let first = #"{"price":3810.1,"text":"a\"}b","rows":[1.10,{"x":2e3}]}"#
+        let data = Data(#"[{"path":"/a","body":\#(first)},{"body": 0.3 ,"path":"/b"}]"#.utf8)
+        let rules = try XPHttpLogServer.parseMockRules(data)
+
+        XCTAssertEqual(String(data: rules[0].body, encoding: .utf8), first)
+        XCTAssertEqual(String(data: rules[1].body, encoding: .utf8), "0.3")
+    }
+
+    func testStatusOutsideTheHTTPRangeIsRejected() throws {
+        for status in [0, -5, 99, 600, 99_999] {
+            let rule = #"{"path":"/a","body":{},"status":\#(status)}"#
+            XCTAssertThrowsError(try XPHttpLogServer.parseMockRules(Data(rule.utf8)), rule)
+        }
+        XCTAssertEqual(try XPHttpLogServer.parseMockRules(Data(#"{"path":"/a","body":{},"status":599}"#.utf8))[0].status, 599)
+    }
+
     func testWronglyTypedFieldsAreRejected() {
         for rule in [#"{"path":"/a","body":{},"status":"500"}"#,
                      #"{"path":"/a","body":{},"delayMs":"300"}"#,
@@ -262,6 +309,13 @@ final class XPMockTests: XCTestCase {
         XCTAssertEqual(XPMockCase.serverError.rule(for: entry)?.status, 500)
         XCTAssertEqual(XPMockCase.empty.rule(for: entry)?.status, 200)
         XCTAssertEqual(XPMockCase.businessError.rule(for: entry)?.status, 200)
+        XCTAssertEqual(same?.contentType, "application/json")
+
+        // "This response" replays the content type the server sent.
+        let text = XPNetworkEntry(url: entry.url, method: "GET", statusCode: 200, requestHeaders: [:],
+                                  responseHeaders: ["content-type": "text/plain; charset=utf-8"], requestBodyPreview: nil,
+                                  responseBodyPreview: "ok", durationMs: 1, bytesReceived: 2, error: nil)
+        XCTAssertEqual(XPMockCase.sameResponse.rule(for: text)?.contentType, "text/plain; charset=utf-8")
 
         // The log keeps only the first 256 KB of a body: replaying that would fake a parse error.
         let cut = XPNetworkEntry(url: entry.url, method: "POST", statusCode: 200, requestHeaders: [:], responseHeaders: [:],
@@ -418,7 +472,10 @@ final class XPMockTests: XCTestCase {
         throw NotListening()
     }
 
+    /// Gives up after `clientTimeout`, so a server that never answers fails the test instead of hanging it.
     private func readAll(_ fd: Int32) -> String {
+        var timeout = timeval(tv_sec: Int(Self.clientTimeout), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {

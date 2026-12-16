@@ -246,7 +246,7 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
             url: url,
             statusCode: rule.status,
             httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Type": "application/json", XPMockStore.headerName: rule.id]
+            headerFields: ["Content-Type": rule.contentType, XPMockStore.headerName: rule.id]
         )
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }

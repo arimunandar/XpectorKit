@@ -27,6 +27,7 @@ final class XPHttpLogServer: @unchecked Sendable {
     private let broadcastQueue = DispatchQueue(label: "com.xpector.httplog.broadcast")
     /// A viewer that takes no bytes for this long is dropped; its browser reconnects and replays.
     private static let viewerSendTimeout = timeval(tv_sec: 2, tv_usec: 0)
+    static let requestReceiveTimeout = timeval(tv_sec: 5, tv_usec: 0)
     private var running = false
 
     /// Open SSE client sockets. Each `GET /stream` adds its fd here; a failed
@@ -469,6 +470,9 @@ final class XPHttpLogServer: @unchecked Sendable {
     /// Reads the request line + headers up to `\r\n\r\n`, and the body of a
     /// mock write.
     private func readRequest(_ fd: Int32, fromLoopback: Bool) -> XPHttpRequest? {
+        // A peer that stalls mid-request would otherwise hold this thread forever.
+        var receiveTimeout = Self.requestReceiveTimeout
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
         var data = Data()
         var byte: UInt8 = 0
         // Bound the header read so an unauthenticated peer can't stream

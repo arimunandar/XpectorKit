@@ -13,6 +13,7 @@ final class XPMockBadge {
     private weak var label: UILabel?
     private var geometryObservation: NSKeyValueObservation?
     private var orientationObserver: NSObjectProtocol?
+    private var sceneObserver: NSObjectProtocol?
 
     private init() {}
 
@@ -20,6 +21,12 @@ final class XPMockBadge {
         XPMockStore.shared.onChange = {
             DispatchQueue.main.async { XPMockBadge.shared.refresh() }
         }
+        // A rule added before any scene connects finds no scene to draw in;
+        // the badge appears once one becomes active.
+        guard shared.sceneObserver == nil else { return }
+        shared.sceneObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.didActivateNotification, object: nil, queue: .main
+        ) { _ in XPMockBadge.shared.refresh() }
     }
 
     /// Reads the count here, on the main thread, rather than taking it from the
