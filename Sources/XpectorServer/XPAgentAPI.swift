@@ -1247,6 +1247,10 @@ extension XPHttpLogServer {
             guard let path = object["path"] as? String, path.hasPrefix("/") else {
                 throw MockRuleError(description: "Each rule needs a path that starts with /.")
             }
+            // The store matches the path alone, so a rule with a query would never match.
+            guard !path.contains("?") else {
+                throw MockRuleError(description: "Rule \(path): path must not hold a query (?). Use the path alone.")
+            }
             let preset = try field(object, "preset", as: String.self, rule: path).map { name in
                 guard let preset = XPMockRule.Preset(rawValue: name) else {
                     throw MockRuleError(description: "Rule \(path): preset must be timeout, malformed or passthrough.")

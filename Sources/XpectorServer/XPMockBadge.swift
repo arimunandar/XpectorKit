@@ -9,7 +9,8 @@ final class XPMockBadge {
     /// UIKit's standard tab bar, which the badge stays above.
     private static let tabBarHeight: CGFloat = 49
 
-    private var window: UIWindow?
+    /// Main thread only. Other captures skip it: it is Xpector's, not the app's.
+    private(set) var window: UIWindow?
     private weak var label: UILabel?
     private var geometryObservation: NSKeyValueObservation?
     private var orientationObserver: NSObjectProtocol?
@@ -37,7 +38,10 @@ final class XPMockBadge {
             window?.isHidden = true
             window = nil
             geometryObservation = nil
-            orientationObserver.map(NotificationCenter.default.removeObserver)
+            if let orientationObserver {
+                NotificationCenter.default.removeObserver(orientationObserver)
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            }
             orientationObserver = nil
             return
         }
@@ -63,6 +67,8 @@ final class XPMockBadge {
                 DispatchQueue.main.async { XPMockBadge.shared.layout() }
             }
         } else {
+            // UIKit posts this notification only between these begin and end calls.
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             orientationObserver = NotificationCenter.default.addObserver(
                 forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main
             ) { _ in XPMockBadge.shared.layout() }

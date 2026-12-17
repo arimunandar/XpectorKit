@@ -61,10 +61,10 @@ final class XPMockStore: @unchecked Sendable {
         set { lock.lock(); changeHandler = newValue; lock.unlock() }
     }
 
-    /// Adds `rule`, replacing any rule for the same method and path.
+    /// Adds `rule`, replacing any rule with the same id or the same method and path.
     func set(_ rule: XPMockRule) {
         lock.lock()
-        rules.removeAll { $0.method == rule.method && $0.path == rule.path }
+        rules.removeAll { $0.id == rule.id || ($0.method == rule.method && $0.path == rule.path) }
         rules.append(rule)
         lock.unlock()
         onChange?()

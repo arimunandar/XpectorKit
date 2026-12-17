@@ -99,7 +99,7 @@ final class XPNavigationCapture: @unchecked Sendable {
         var roots: [XPNavNode] = []
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows {
+            for window in windowScene.windows where window !== XPMockBadge.shared.window {
                 guard let rootVC = window.rootViewController else { continue }
                 let node = buildNode(for: rootVC, isModal: false)
                 roots.append(node)

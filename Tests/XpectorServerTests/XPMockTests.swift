@@ -40,6 +40,16 @@ final class XPMockTests: XCTestCase {
         XCTAssertEqual(XPMockStore.shared.all().last?.hits, 1)
     }
 
+    func testRuleWithTheSameIdReplacesTheOldOne() {
+        XPMockStore.shared.set(rule(id: "x", method: "GET", path: "/one"))
+        XPMockStore.shared.set(rule(id: "x", method: "GET", path: "/two"))
+        XCTAssertEqual(XPMockStore.shared.all().map(\.path), ["/two"])
+
+        XPMockStore.shared.set(rule(id: "y", method: "GET", path: "/three"))
+        XPMockStore.shared.remove(id: "x")
+        XCTAssertEqual(XPMockStore.shared.all().map(\.id), ["y"])
+    }
+
     // MARK: - Interceptor
 
     func testInterceptorAnswersFromTheRuleWithoutTheNetwork() throws {
@@ -243,6 +253,11 @@ final class XPMockTests: XCTestCase {
             XCTAssertThrowsError(try XPHttpLogServer.parseMockRules(Data(rule.utf8)), rule)
         }
         XCTAssertEqual(try XPHttpLogServer.parseMockRules(Data(#"{"path":"/a","body":{},"status":599}"#.utf8))[0].status, 599)
+    }
+
+    func testPathWithAQueryIsRejected() {
+        let rule = #"{"path":"/api/orders?page=1","body":{}}"#
+        XCTAssertThrowsError(try XPHttpLogServer.parseMockRules(Data(rule.utf8)), rule)
     }
 
     func testWronglyTypedFieldsAreRejected() {
