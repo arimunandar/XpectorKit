@@ -5,6 +5,14 @@ import XpectorKit
 struct XPHttpRequest {
     let path: String
     let query: [String: String]
+    var method = "GET"
+    /// Header names lower-cased.
+    var headers: [String: String] = [:]
+    var body = Data()
+    /// The peer is on this machine — the simulator host, not the LAN.
+    var fromLoopback = false
+    /// `Content-Length` was over the cap, so the body was not read.
+    var bodyTooLarge = false
 
     func string(_ key: String) -> String? {
         guard let value = query[key], !value.isEmpty else { return nil }
@@ -61,8 +69,9 @@ struct XPHttpRequest {
 /// - **Self-describing** — `GET /api` lists every endpoint and its parameters,
 ///   so an agent can discover the surface without documentation.
 ///
-/// It inherits the viewer's trust model exactly: same LAN, DEBUG-gated, and
-/// strictly read-only — no endpoint here mutates app state.
+/// It inherits the viewer's trust model: same LAN, DEBUG-gated, and read-only,
+/// with one exception — `/api/mocks` changes which requests get a fake
+/// response, and takes writes only from this machine (see `serveMocks`).
 extension XPHttpLogServer {
 
     // MARK: - Router
@@ -93,9 +102,13 @@ extension XPHttpLogServer {
             serveAgentScreen(fd, request)
         case "/api/summary":
             serveAgentSummary(fd, request)
+        case "/api/mocks":
+            serveMocks(fd, request)
         default:
             // `/api/network/<id>`, `/api/ws/<connectionId>`, `/api/node/<ref>`
-            if let id = suffix(of: request.path, after: "/api/network/") {
+            if let id = suffix(of: request.path, after: "/api/mocks/") {
+                serveMockDelete(fd, request, id: id)
+            } else if let id = suffix(of: request.path, after: "/api/network/") {
                 serveAgentNetworkDetail(fd, request, id: id)
             } else if let id = suffix(of: request.path, after: "/api/ws/") {
                 serveAgentWSDetail(fd, request, id: id)
@@ -140,7 +153,7 @@ extension XPHttpLogServer {
             service: "xpector-agent-api",
             protocolVersion: XPConstants.protocolVersion,
             appName: appName,
-            readOnly: true,
+            readOnly: false,
             buffers: [
                 "logs": recentLogs().count,
                 "network": recentNetwork(Int.max).count,
@@ -192,9 +205,12 @@ extension XPHttpLogServer {
                 Endpoint(path: "/api/screen",
                          params: "encoding=binary|base64",
                          returns: "Current screen as JPEG, or base64 JSON for tool transports."),
+                Endpoint(path: "/api/mocks",
+                         params: "format",
+                         returns: "Mock rules. POST a rule or an array {method?, path, status?, delayMs?, body} to add; DELETE clears all, DELETE /api/mocks/<id> one. Instead of body, preset: timeout (fails after delayMs), malformed (status with broken JSON) or passthrough (the real server, delayMs later)."),
             ],
             notes: [
-                "Read-only: nothing here mutates the app.",
+                "Read-only except /api/mocks: POST and DELETE there need a request from this machine with the header X-Xpector-Agent: 1. Rules live until the app relaunches.",
                 "Add ?format=text to any list endpoint for a compact rendering that costs far fewer tokens than JSON.",
                 "Poll with ?since=<nextCursor> to fetch only what is new; an evicted cursor falls back to a timestamp match.",
                 "Node refs printed as #abcd1234 come from the most recent /api/hierarchy or /api/find call and resolve via /api/node/<ref>.",
@@ -202,7 +218,7 @@ extension XPHttpLogServer {
         )
 
         if request.wantsText {
-            var lines = ["xpector agent API — \(appName) (read-only, protocol \(XPConstants.protocolVersion))", ""]
+            var lines = ["xpector agent API — \(appName) (read-only except /api/mocks, protocol \(XPConstants.protocolVersion))", ""]
             for endpoint in payload.endpoints {
                 lines.append("GET \(endpoint.path)")
                 lines.append("    params:  \(endpoint.params)")
@@ -283,6 +299,8 @@ extension XPHttpLogServer {
             let durationMs: Double
             let bytes: Int64
             let error: String?
+            /// The mock rule that answered, when no server did.
+            let mock: String?
         }
 
         let needle = request.string("q")?.lowercased()
@@ -327,7 +345,8 @@ extension XPHttpLogServer {
                 status: entry.statusCode, host: Self.host(of: url),
                 path: Self.pathAndQuery(of: url), url: url,
                 durationMs: (entry.durationMs * 10).rounded() / 10,
-                bytes: entry.bytesReceived, error: entry.error
+                bytes: entry.bytesReceived, error: entry.error,
+                mock: Self.mockRuleId(of: entry)
             )
         }
 
@@ -335,7 +354,8 @@ extension XPHttpLogServer {
             let lines = items.map { item -> String in
                 let status = item.status == 0 ? "---" : String(item.status)
                 let error = item.error.map { "  !\($0)" } ?? ""
-                return "\(Self.clock(item.t)) \(item.method) \(status) \(Int(item.durationMs))ms \(item.host)\(item.path)\(error)"
+                let mock = item.mock == nil ? "" : "MOCK "
+                return "\(Self.clock(item.t)) \(mock)\(item.method) \(status) \(Int(item.durationMs))ms \(item.host)\(item.path)\(error)"
             }
             var text = render(lines, page: page, empty: "no matching requests")
             if !items.isEmpty {
@@ -1071,5 +1091,275 @@ extension XPHttpLogServer {
                code / 100 == hundreds { return true }
         }
         return false
+    }
+}
+
+// MARK: - Mock rules
+
+extension XPHttpLogServer {
+
+    /// A browser page cannot send a custom header to another origin without a
+    /// preflight, which this server never answers. A page that rebinds its own
+    /// name to 127.0.0.1 is same-origin and needs no preflight, so a write must
+    /// also carry no `Origin` (browsers always send one on POST and DELETE) and
+    /// name this machine in `Host`.
+    static let mockWriteHeader = "x-xpector-agent"
+
+    private struct MockItem: Encodable {
+        let id: String
+        let method: String
+        let path: String
+        let status: Int
+        let delayMs: Int
+        let preset: String?
+        let bodyBytes: Int
+        let hits: Int
+    }
+
+    static func mockRuleId(of entry: XPNetworkEntry) -> String? {
+        entry.responseHeaders.first { $0.key.lowercased() == XPMockStore.headerName.lowercased() }?.value
+    }
+
+    func serveMocks(_ fd: Int32, _ request: XPHttpRequest) {
+        switch request.method {
+        case "POST":
+            guard allowsMockWrite(fd, request) else { return }
+            guard !request.bodyTooLarge else {
+                writeAgentError(fd, status: "413 Payload Too Large",
+                                message: "A mock body can be at most \(Self.maxMockBodyBytes / 1024) KiB.")
+                return
+            }
+
+            let rules: [XPMockRule]
+            do {
+                rules = try Self.parseMockRules(request.body)
+            } catch {
+                writeAgentError(fd, status: "400 Bad Request", message: "\(error)")
+                return
+            }
+            rules.forEach { XPMockStore.shared.set($0) }
+            writeMockList(fd, request)
+        case "DELETE":
+            guard allowsMockWrite(fd, request) else { return }
+
+            XPMockStore.shared.removeAll()
+            writeMockList(fd, request)
+        default:
+            writeMockList(fd, request)
+        }
+    }
+
+    func serveMockDelete(_ fd: Int32, _ request: XPHttpRequest, id: String) {
+        guard request.method == "DELETE" else {
+            writeAgentError(fd, status: "405 Method Not Allowed", message: "Use DELETE /api/mocks/<id>.")
+            return
+        }
+        guard allowsMockWrite(fd, request) else { return }
+
+        // The request path is still percent-encoded; a Mock-menu id holds spaces and slashes.
+        let id = id.removingPercentEncoding ?? id
+        if XPMockStore.shared.remove(id: id) {
+            writeMockList(fd, request)
+        } else {
+            writeAgentError(fd, status: "404 Not Found", message: "No mock rule \(id). GET /api/mocks lists them.")
+        }
+    }
+
+    private func allowsMockWrite(_ fd: Int32, _ request: XPHttpRequest) -> Bool {
+        guard request.fromLoopback else {
+            writeAgentError(fd, status: "403 Forbidden",
+                            message: "Mock rules can only be changed from this machine.")
+            return false
+        }
+        guard request.headers[Self.mockWriteHeader] != nil else {
+            writeAgentError(fd, status: "403 Forbidden",
+                            message: "Send the header X-Xpector-Agent: 1 to change mock rules.")
+            return false
+        }
+        guard request.headers["origin"] == nil, Self.isLocalHost(request.headers["host"]) else {
+            writeAgentError(fd, status: "403 Forbidden",
+                            message: "Mock rules change only through localhost or 127.0.0.1, never from a web page.")
+            return false
+        }
+        return true
+    }
+
+    /// `Host` without its port is a loopback name or address.
+    static func isLocalHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+
+        let name: Substring
+        if host.hasPrefix("[") {
+            name = host.dropFirst().prefix { $0 != "]" }
+        } else {
+            name = host.split(separator: ":", maxSplits: 1).first ?? ""
+        }
+        return ["localhost", "127.0.0.1", "::1"].contains(String(name))
+    }
+
+    private func writeMockList(_ fd: Int32, _ request: XPHttpRequest) {
+        let items = XPMockStore.shared.all().map {
+            MockItem(id: $0.id, method: $0.method ?? "*", path: $0.path, status: $0.status,
+                     delayMs: $0.delayMs, preset: $0.preset?.rawValue, bodyBytes: $0.body.count, hits: $0.hits)
+        }
+        if request.wantsText {
+            let lines = items.map { item in
+                let answer: String
+                switch item.preset {
+                case "timeout": answer = "timeout after \(item.delayMs)ms"
+                case "passthrough": answer = "real server after \(item.delayMs)ms"
+                case "malformed": answer = "\(item.status), malformed body"
+                default: answer = "\(item.status), \(item.bodyBytes) bytes"
+                }
+                return "\(item.id) \(item.method) \(item.path) -> \(answer), \(item.hits) hits"
+            }
+            writeAgentText(fd, lines.isEmpty ? "no mock rules" : lines.joined(separator: "\n"))
+        } else {
+            writeAgentList(fd, items: items, page: nil)
+        }
+    }
+
+    struct MockRuleError: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    /// An optional field: absent or null is nil, any other type is an error
+    /// rather than a silent default.
+    private static func field<T>(_ object: [String: Any], _ key: String, as _: T.Type, rule path: String) throws -> T? {
+        guard let value = object[key], !(value is NSNull) else { return nil }
+        guard let typed = value as? T else {
+            throw MockRuleError(description: "Rule \(path): \(key) has the wrong type.")
+        }
+        return typed
+    }
+
+    /// Reads one rule object or an array of them. `body` may be any JSON value
+    /// (served as is) or a string (served as its UTF-8 bytes). A rule with a
+    /// `preset` has no body; timeout and passthrough have no status either.
+    static func parseMockRules(_ data: Data) throws -> [XPMockRule] {
+        let json = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        let objects: [Any] = (json as? [Any]) ?? [json]
+        let rawBodies = Self.rawBodies(data)
+        return try objects.enumerated().map { index, item in
+            guard let object = item as? [String: Any] else {
+                throw MockRuleError(description: "Each rule must be a JSON object.")
+            }
+            guard let path = object["path"] as? String, path.hasPrefix("/") else {
+                throw MockRuleError(description: "Each rule needs a path that starts with /.")
+            }
+            // The store matches the path alone, so a rule with a query would never match.
+            guard !path.contains("?") else {
+                throw MockRuleError(description: "Rule \(path): path must not hold a query (?). Use the path alone.")
+            }
+            let preset = try field(object, "preset", as: String.self, rule: path).map { name in
+                guard let preset = XPMockRule.Preset(rawValue: name) else {
+                    throw MockRuleError(description: "Rule \(path): preset must be timeout, malformed or passthrough.")
+                }
+                return preset
+            }
+
+            let body: Data
+            if let preset {
+                let unused = preset == .malformed ? ["body"] : ["body", "status"]
+                if let key = unused.first(where: { object[$0] != nil }) {
+                    throw MockRuleError(description: "Rule \(path): a \(preset.rawValue) rule takes no \(key).")
+                }
+                body = preset == .malformed ? XPMockRule.malformedBody : Data()
+            } else {
+                guard let bodyValue = object["body"] else {
+                    throw MockRuleError(description: "Rule \(path) has no body.")
+                }
+                let raw = index < rawBodies.count ? rawBodies[index] : nil
+                if let text = bodyValue as? String {
+                    body = Data(text.utf8)
+                } else if let raw, let reparsed = try? JSONSerialization.jsonObject(with: raw, options: [.fragmentsAllowed]),
+                          (reparsed as AnyObject).isEqual(bodyValue) {
+                    body = raw
+                } else {
+                    body = try JSONSerialization.data(withJSONObject: bodyValue, options: [.fragmentsAllowed])
+                }
+            }
+            let status = try field(object, "status", as: Int.self, rule: path) ?? 200
+            guard (100...599).contains(status) else {
+                throw MockRuleError(description: "Rule \(path): status must be from 100 to 599.")
+            }
+            let method = try field(object, "method", as: String.self, rule: path)?.uppercased()
+            return XPMockRule(
+                id: try field(object, "id", as: String.self, rule: path) ?? String(UUID().uuidString.prefix(8)).lowercased(),
+                method: method == "*" ? nil : method,
+                path: path,
+                status: status,
+                body: body,
+                delayMs: max(0, try field(object, "delayMs", as: Int.self, rule: path) ?? 0),
+                preset: preset
+            )
+        }
+    }
+
+    /// The bytes of each rule's `body` value as sent, in rule order, nil where a
+    /// rule has none. Parsing and re-encoding a body turns 3810.1 into
+    /// 3810.0999999999999, which breaks an app that decodes prices as `Decimal`.
+    /// Reads JSON that `JSONSerialization` already accepted.
+    static func rawBodies(_ data: Data) -> [Data?] {
+        let bytes = [UInt8](data)
+        var i = 0
+        func at(_ char: Unicode.Scalar) -> Bool { i < bytes.count && bytes[i] == UInt8(ascii: char) }
+        func slice(from start: Int) -> Data { Data(bytes[min(start, bytes.count)..<min(i, bytes.count)]) }
+        func skipSpace() {
+            while i < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[i]) { i += 1 }
+        }
+        func skipString() {
+            i += 1
+            while i < bytes.count, !at("\"") { i += at("\\") ? 2 : 1 }
+            i += 1
+        }
+        func skipValue() {
+            if at("\"") { return skipString() }
+            guard at("{") || at("[") else {
+                while i < bytes.count, !Array(",}] \t\n\r".utf8).contains(bytes[i]) { i += 1 }
+                return
+            }
+            var depth = 0
+            repeat {
+                if at("\"") { skipString(); continue }
+                if at("{") || at("[") { depth += 1 }
+                if at("}") || at("]") { depth -= 1 }
+                i += 1
+            } while depth > 0 && i < bytes.count
+        }
+        func bodyOfObject() -> Data? {
+            i += 1
+            var body: Data?
+            while true {
+                skipSpace()
+                guard i < bytes.count, !at("}") else { i += 1; return body }
+                let keyStart = i
+                skipString()
+                let key = try? JSONSerialization.jsonObject(with: slice(from: keyStart), options: [.fragmentsAllowed])
+                skipSpace()
+                i += 1 // the colon
+                skipSpace()
+                let valueStart = i
+                skipValue()
+                if key as? String == "body" { body = slice(from: valueStart) }
+                skipSpace()
+                if at(",") { i += 1 }
+            }
+        }
+
+        skipSpace()
+        if at("{") { return [bodyOfObject()] }
+        guard at("[") else { return [] }
+        i += 1
+        var bodies: [Data?] = []
+        while true {
+            skipSpace()
+            guard i < bytes.count, !at("]") else { return bodies }
+            let start = i
+            if at("{") { bodies.append(bodyOfObject()) } else { skipValue(); bodies.append(nil) }
+            skipSpace()
+            if at(",") { i += 1 }
+            if i == start { return bodies }
+        }
     }
 }

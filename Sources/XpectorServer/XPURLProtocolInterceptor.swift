@@ -9,6 +9,11 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
     private var capturedRequestBody: Data?
     private var startTime: CFAbsoluteTime = 0
     private var capturedResponse: HTTPURLResponse?
+    /// A delayed mock answer or forward, cancelled when the load is torn down first.
+    private var delayedWork: DispatchWorkItem?
+    /// The mock rule that handled this load. The log marks the entry with it,
+    /// also when no mock response exists: a timeout, or a passthrough.
+    private var mockRuleId: String?
 
     /// Guards `recordEntry` so one load yields exactly one captured entry no
     /// matter which terminal path runs first — the forwarding completion, an
@@ -172,6 +177,16 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
             mutable.httpBody = body
         }
 
+        var mockDelayMs = 0
+        if let url = mutable.url, let rule = XPMockStore.shared.match(method: mutable.httpMethod ?? "GET", url: url) {
+            mockRuleId = rule.id
+            guard rule.preset == .passthrough else {
+                serveMock(rule, url: url)
+                return
+            }
+            mockDelayMs = rule.delayMs
+        }
+
         let dispatchBlock = { [weak self] in
             guard let self else { return }
             self.dataTask = Self.forwardingSession.dataTask(with: mutable as URLRequest) { [weak self] data, response, error in
@@ -214,14 +229,53 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
             self.dataTask?.resume()
         }
 
-        if params.delayMs > 0 {
-            DispatchQueue.global().asyncAfter(deadline: .now() + params.delayMs / 1000.0, execute: dispatchBlock)
+        let delayMs = params.delayMs + Double(mockDelayMs)
+        if delayMs > 0 {
+            let work = DispatchWorkItem(block: dispatchBlock)
+            delayedWork = work
+            DispatchQueue.global().asyncAfter(deadline: .now() + delayMs / 1000.0, execute: work)
         } else {
             dispatchBlock()
         }
     }
 
+    /// Answers from a mock rule instead of the network. The response carries
+    /// `XPMockStore.headerName`, so the log shows it as a mock.
+    private func serveMock(_ rule: XPMockRule, url: URL) {
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: rule.status,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": rule.contentType, XPMockStore.headerName: rule.id]
+        )
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if rule.preset == .timeout {
+                let error = URLError(.timedOut)
+                self.recordEntry(error: error)
+                self.client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
+            self.capturedResponse = response
+            self.responseData = rule.body
+            self.recordEntry(error: nil)
+            if let response {
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            self.client?.urlProtocol(self, didLoad: rule.body)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if rule.delayMs > 0 {
+            delayedWork = work
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(rule.delayMs), execute: work)
+        } else {
+            work.perform()
+        }
+    }
+
     override func stopLoading() {
+        delayedWork?.cancel()
+        delayedWork = nil
         dataTask?.cancel()
         dataTask = nil
         // The URL loading system also calls this when it tears a load down
@@ -252,11 +306,14 @@ final class XPURLProtocolInterceptor: URLProtocol, @unchecked Sendable {
             requestBodyPreview = String(data: body.prefix(65536), encoding: .utf8)
         }
 
-        let responseHeaders: [String: String]
+        var responseHeaders: [String: String]
         if let fields = capturedResponse?.allHeaderFields as? [String: String] {
             responseHeaders = fields
         } else {
             responseHeaders = [:]
+        }
+        if let mockRuleId {
+            responseHeaders[XPMockStore.headerName] = mockRuleId
         }
 
         var responseBodyPreview: String?

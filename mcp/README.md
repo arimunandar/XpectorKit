@@ -11,7 +11,7 @@ of Xcode.
 ## Setup
 
 The app side needs nothing beyond the normal XpectorKit integration: link
-**XpectorServer**, run a DEBUG build. The agent API it serves is read-only, and
+**XpectorServer**, run a DEBUG build. The agent API it serves is read-only except `/api/mocks`, and
 compiled out of Release exactly like the rest of the SDK.
 
 Build it first — this package is not on npm yet:

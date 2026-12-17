@@ -12,7 +12,8 @@
  * repeated polling affordable inside a context window. Tools that an agent may
  * want to post-process (`network_request`, `node`) return JSON instead.
  *
- * The whole surface is read-only. Nothing here can modify the app.
+ * Every tool here is read-only. The agent API's one write route, /api/mocks,
+ * has no tool.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';

@@ -125,6 +125,8 @@ private struct XPNetworkRow: View {
 struct XPNetworkEntryDetail: View {
     let entry: XPNetworkEntry
     @State private var tab = 0
+    /// The rule now answering this request's method and path, re-read after each pick.
+    @State private var activeMock: XPMockRule?
 
     var body: some View {
         ZStack {
@@ -160,6 +162,44 @@ struct XPNetworkEntryDetail: View {
         }
         .navigationTitle("Request")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .navigationBarTrailing) { mockMenu } }
+        .onAppear(perform: readActiveMock)
+    }
+
+    /// Picks what this request's method and path get next time, without the agent API.
+    private var mockMenu: some View {
+        Menu {
+            ForEach(XPMockCase.allCases, id: \.self) { mockCase in
+                if let rule = mockCase.rule(for: entry) {
+                    Button(mockCase.title) {
+                        XPMockStore.shared.set(rule)
+                        readActiveMock()
+                    }
+                }
+            }
+            if let activeMock {
+                Button("Remove this mock", role: .destructive) {
+                    XPMockStore.shared.remove(id: activeMock.id)
+                    readActiveMock()
+                }
+            }
+            if !XPMockStore.shared.all().isEmpty {
+                Button("Remove all mocks", role: .destructive) {
+                    XPMockStore.shared.removeAll()
+                    readActiveMock()
+                }
+            }
+        } label: {
+            Text(activeMock == nil ? "Mock" : "Mocked")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(activeMock == nil ? XPTheme.accent : XPTheme.red)
+        }
+        .disabled(XPMockCase.key(for: entry) == nil)
+    }
+
+    private func readActiveMock() {
+        guard let key = XPMockCase.key(for: entry) else { activeMock = nil; return }
+        activeMock = XPMockStore.shared.all().last { $0.matches(method: key.method, path: key.path) }
     }
 
     @ViewBuilder private var tabContent: some View {
